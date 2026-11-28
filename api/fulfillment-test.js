@@ -2,6 +2,7 @@ import Stripe from 'stripe';
 import {createHash} from 'node:crypto';
 import {requireAdminSession,fail} from './_lib/admin.js';
 import {emailState,sendDueEmails} from './_lib/order-notifications.js';
+import {checkSupplier} from './_lib/supplier-guard.js';
 import {businessSettings,simulationGate} from './_lib/business-settings.js';
 
 // Sandbox only. Never creates CJ orders, payouts, charges or wallet transfers.
@@ -59,7 +60,17 @@ export async function startSimulation(stripe,s,o,settings=null,manual=false){
  if(s.metadata?.simulation_started_at)return s;
  const policy=settings||await businessSettings();
  if(simulationGate(s,o,policy,manual))return s;
- // Stable timestamp and idempotency key across concurrent requests. Uses paid charge time.
+ if(s.metadata?.supplier_guard_v1==='true'){
+  const last=Number(s.metadata?.supplier_check_at||0);
+  if(!manual&&s.metadata?.supplier_check_state==='hold'&&Date.now()/1000-last<240)return s;
+  const check=await checkSupplier(s);
+  s=await stripe.checkout.sessions.update(s.id,{metadata:{supplier_check_state:check.ok?'verified':'hold',supplier_check_reason:check.reason,supplier_check_at:String(Math.floor(Date.now()/1000))}});
+  if(!check.ok)return s;
+  s=await stripe.checkout.sessions.retrieve(s.id);
+  const fresh=await inspect(stripe,s);
+  if(simulationGate(s,fresh,policy,manual))return s;
+ }
+ // Stable timestamp and idempotency key across concurrent requests.
  const pi=await stripe.paymentIntents.retrieve(typeof s.payment_intent==='string'?s.payment_intent:s.payment_intent.id);
  if(pi.status!=='succeeded'||pi.livemode!==false)return s;
  return stripe.checkout.sessions.update(s.id,{metadata:{simulation_started_at:String(pi.created)}},{idempotencyKey:'sc-sandbox-auto-v2-'+s.id});
@@ -70,7 +81,7 @@ export async function notify(stripe,s,o,settings=null){
 async function orderDetails(stripe,s,o){
  const lines=await stripe.checkout.sessions.listLineItems(s.id,{limit:100});
  const policy=await businessSettings().catch(()=>null);
- return {...o,registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,o),emails:policy?.auto_emails?emailState(s,o,simulation(s,o)):{...emailState(s,o,simulation(s,o)),enabled:false,due:[]},simulationBlock:policy?simulationGate(s,o,policy):'Settings unavailable',items:lines.data.map(l=>({name:l.description,quantity:l.quantity,amount:l.amount_total})),confirmation:{subject:'Southern Cart Co. — TEST order '+s.id.slice(-10),body:o.status==='refunded'?'Your sandbox payment was fully refunded. No merchandise will ship.':o.status==='refund_pending'?'Your sandbox refund is pending. Simulated fulfillment is on hold.':'Your sandbox payment was recorded. This is a simulated order; no merchandise will ship.',sent:false}};
+ return {...o,registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,o),emails:policy?.auto_emails?emailState(s,o,simulation(s,o)):{...emailState(s,o,simulation(s,o)),enabled:false,due:[]},simulationBlock:policy?(simulationGate(s,o,policy)||(s.metadata?.supplier_check_state==='hold'?s.metadata.supplier_check_reason:null)):'Settings unavailable',supplierCheck:s.metadata?.supplier_check_state||'not_checked',supplierReason:s.metadata?.supplier_check_reason||null,items:lines.data.map(l=>({name:l.description,quantity:l.quantity,amount:l.amount_total})),confirmation:{subject:'Southern Cart Co. — TEST order '+s.id.slice(-10),body:o.status==='refunded'?'Your sandbox payment was fully refunded. No merchandise will ship.':o.status==='refund_pending'?'Your sandbox refund is pending. Simulated fulfillment is on hold.':'Your sandbox payment was recorded. This is a simulated order; no merchandise will ship.',sent:false}};
 }
 async function raw(req){
  if(Buffer.isBuffer(req.body))return req.body;
