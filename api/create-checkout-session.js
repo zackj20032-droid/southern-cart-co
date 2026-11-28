@@ -63,6 +63,10 @@ export default async function handler(req, res) {
       if(changed)await stripe.checkout.sessions.update(sessionId,{shipping_options:[shippingOption(q.shipping)],metadata:{zip,shipping_cents:amount}});
       return res.status(200).json({shipping:q.shipping,subtotal:q.subtotal,zip,changed});
     }
+    if(body.action==='quote'){
+      const q=await quoteCart(client,body.items,body.zip,body.country||'US');
+      return res.status(200).json(q);
+    }
     if(body.action!=='cart'&&body.action!=='sample')throw bad('Choose a checkout test');
     const isCart=body.action==='cart';
     const q=isCart?await quoteCart(client,body.items,body.zip,'US'):null;
