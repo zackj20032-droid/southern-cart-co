@@ -1,6 +1,6 @@
 import {businessSettings} from './business-settings.js';
 import {cj,parseVariants,freight,money} from './cj.js';
-export async function quoteCart(client,items,zip,country='US'){
+export async function quoteCart(client,items,zip,country='US',promoCode=''){
  const reject=(message,status=400)=>{throw Object.assign(Error(message),{status})};
  if(country!=='US'||!/^\d{5}$/.test(String(zip||'')))reject('Enter a valid US five-digit delivery ZIP');
  if(!Array.isArray(items)||items.length<1||items.length>20)reject('Cart must contain 1–20 item lines');
@@ -44,7 +44,7 @@ export async function quoteCart(client,items,zip,country='US'){
     if(!Number.isFinite(unitPrice)||unitPrice<=0)reject('Supplier pricing could not be verified',409);
     }
    }
-   verified.push({id:p.id,name:p.name,unitPrice,qty:i.qty,vid:v.vid,origin:d.origin,supplierUnitCost:v.cost});
+   verified.push({id:p.id,name:p.name,unitPrice,qty:i.qty,vid:v.vid,pid:d.pid,origin:d.origin,supplierUnitCost:v.cost});
  }
  const shippingGroups=await Promise.all([...new Set(verified.map(v=>v.origin))].map(async origin=>{
    const methods=await freight(verified.filter(v=>v.origin===origin).map(v=>({vid:v.vid,qty:v.qty})),String(zip),origin);
@@ -52,8 +52,19 @@ export async function quoteCart(client,items,zip,country='US'){
    return {origin,selected:methods[0],alternatives:methods};
  }));
  const shipping=money(shippingGroups.reduce((s,g)=>s+g.selected.price,0));
+ const originalSubtotal=money(verified.reduce((s,v)=>s+v.unitPrice*v.qty,0));
+ let promotion=null;
+ if(promoCode){
+  const code=String(promoCode).trim().toUpperCase();
+  if(!/^[A-Z0-9_-]{3,24}$/.test(code))reject('Invalid promotion code');
+  const {data,error}=await client.from('sandbox_promotions').select('code,percent,active,expires_at').eq('code',code).maybeSingle();
+  if(error||!data?.active||(data.expires_at&&Date.parse(data.expires_at)<=Date.now()))reject('Promotion is unavailable or expired',409);
+  promotion={code,percent:data.percent};
+  for(const v of verified)v.unitPrice=money(v.unitPrice*(100-data.percent)/100);
+ }
  const subtotal=money(verified.reduce((s,v)=>s+v.unitPrice*v.qty,0));
  if(!Number.isFinite(shipping)||shipping<=0||!Number.isFinite(subtotal)||subtotal<=0)reject('Invalid quote',409);
  const supplierProductCents=verified.reduce((n,v)=>n+Math.round(v.supplierUnitCost*100)*v.qty,0);
- return {supplierProductCents,supplierFreightCents:Math.round(shipping*100),items:verified.map(({id,name,unitPrice,qty})=>({id,name,unitPrice,qty})),subtotal,shipping,estimatedBeforeTax:money(subtotal+shipping),shippingGroups,quotedAt:new Date().toISOString(),zip:String(zip),country,readyForPayment:false,taxStatus:'not_configured'};
+ if(Math.round((subtotal+shipping)*100)<=supplierProductCents+Math.round(shipping*100))reject('Price or discount does not cover the quoted supplier cost',409);
+ return {promotion,originalSubtotal,discount:money(originalSubtotal-subtotal),supplierLines:verified.map(({id,pid,vid,origin,qty})=>({id,pid,vid,origin,qty})),supplierProductCents,supplierFreightCents:Math.round(shipping*100),items:verified.map(({id,name,unitPrice,qty})=>({id,name,unitPrice,qty})),subtotal,shipping,estimatedBeforeTax:money(subtotal+shipping),shippingGroups,quotedAt:new Date().toISOString(),zip:String(zip),country,readyForPayment:false,taxStatus:'not_configured'};
 }
