@@ -1,0 +1,58 @@
+import {createHash} from 'node:crypto';
+import {eligibleAddress,fixedRecipient} from './cj-sandbox-handler.js';
+import {inspect} from '../fulfillment-test.js';
+import {checkSupplier} from './supplier-guard.js';
+import {buildDeliveryPayloads} from './delivery-payload.js';
+import {simulationGate,businessSettings} from './business-settings.js';
+import {cj,createCjSandboxOrder} from './cj.js';
+
+const endpoint='https://kazqnhkhikxyijijkocl.supabase.co/functions/v1/sc-cj-sandbox-ledger';
+const safeId=x=>typeof x==='string'&&/^[A-Za-z0-9_-]{1,200}$/.test(x);
+export function autoCjEligible(s,policy){
+ return policy?.auto_simulation===true&&s.livemode===false&&s.status==='complete'&&s.payment_status==='paid'&&s.metadata?.kind==='cj_cart'&&s.metadata?.cj_auto_v1==='true'&&eligibleAddress(s);
+}
+export async function autoCjSandbox(stripe,s,policy,nonce){
+ if(process.env.VERCEL_ENV!=='preview'||process.env.STRIPE_CHECKOUT_TEST_ENABLED!=='true'||!/^(sk|rk)_test_/.test(process.env.STRIPE_SECRET_KEY||'')||!autoCjEligible(s,policy)||typeof nonce!=='string'||!/^[0-9a-f-]{36}$/i.test(nonce))return {state:'skipped'};
+ const hash=createHash('sha256').update(s.id).digest('hex');
+ const ledger=async(action,row={},extra={})=>{
+  const r=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json','x-sc-worker-secret':process.env.SC_SANDBOX_WORKER_SECRET},body:JSON.stringify({p_nonce:nonce,p_action:action,p_owner:s.metadata.owner,p_hash:hash,p_ref:row.reference,p_origin:row.origin,...extra}),signal:AbortSignal.timeout(10000),redirect:'error'});
+  if(!r.ok)throw Error('CJ ledger unavailable');return (await r.json()).data;
+ };
+ const rows=await ledger('list');
+ if(!Array.isArray(rows))throw Error('CJ ledger response invalid');
+ const reconcile=async(row)=>{
+  if(row.state==='verified'&&row.cj_status==='CREATED')return true;
+  try{
+   const d=await cj('/shopping/order/getOrderDetail',{orderId:row.cj_order_id||row.reference});
+   if(!d||![1,'1',true].includes(d.isSandbox)||d.orderNum!==row.reference||!safeId(d.orderId))return false;
+   const status=typeof d.orderStatus==='string'&&/^[A-Z_]{1,50}$/.test(d.orderStatus)?d.orderStatus:'UNKNOWN';
+   return await ledger('verified',row,{p_id:d.orderId,p_status:status})===true;
+  }catch{return false;}
+ };
+ // Existing claims, even uncertain ones, can only be reconciled, never resubmitted.
+ for(const row of rows)await reconcile(row);
+ const fresh=await stripe.checkout.sessions.retrieve(s.id);
+ const currentPolicy=await businessSettings();
+ const o=await inspect(stripe,fresh);
+ if(!autoCjEligible(fresh,currentPolicy)||o.status!=='funding_method_required'||!o.paymentVerified||simulationGate(fresh,o,{...currentPolicy,funding_mode:'strict'}))return {state:'held'};
+ const check=await checkSupplier(fresh);
+ if(!check.ok)return {state:'held'};
+ const prepared=buildDeliveryPayloads(fresh,check);
+ if(!prepared.ok)return {state:'held'};
+ // Submit at most one new warehouse group per scheduled run.
+ const order=prepared.orders.find(p=>!rows.some(row=>row.reference===p.orderNumber));
+ if(!order)return {state:rows.every(r=>r.state==='verified')?'verified':'review'};
+ const final=await stripe.checkout.sessions.retrieve(s.id);
+ const finalPolicy=await businessSettings();
+ const verified=await inspect(stripe,final);
+ if(!autoCjEligible(final,finalPolicy)||verified.status!=='funding_method_required'||!verified.paymentVerified||simulationGate(final,verified,{...finalPolicy,funding_mode:'strict'}))return {state:'held'};
+ const row={reference:order.orderNumber,origin:order.fromCountryCode};
+ if(await ledger('claim',row)!==true)return {state:'already_claimed'};
+ try{
+  const payload={...order,...fixedRecipient,isSandbox:1,payType:3,remark:'SOUTHERN CART CO. SANDBOX TEST — NO SHIPMENT'};
+  const d=await createCjSandboxOrder(payload);
+  if(!safeId(d?.orderId)){await ledger('review',row);return {state:'review'};}
+  if(await ledger('created',row,{p_id:d.orderId})!==true)return {state:'review'};
+  return {state:await reconcile({...row,state:'created',cj_order_id:d.orderId})?'created_verified':'created'};
+ }catch{await ledger('review',row).catch(()=>{});return {state:'review'};}
+}
