@@ -17,6 +17,7 @@ async function inspect(stripe,s){
  if(c.refunded||c.amount_refunded>0||c.disputed)return {...base,status:'refund_or_dispute_hold'};
  const refunds=await stripe.refunds.list({charge:c.id,limit:1});
  if(refunds.data.length)return {...base,status:'refund_or_dispute_hold'};
+ if(s.metadata?.sandbox_cancel_requested==='true')return {...base,status:'cancellation_hold'};
  if(pi.review||c.outcome?.risk_level!=='normal')return {...base,status:'risk_review'};
  const txn=c.balance_transaction;
  if(!txn||typeof txn==='string'||txn.currency!=='usd'||!Number.isInteger(txn.net)||txn.net<0)return {...base,status:'funds_unverified'};
@@ -35,11 +36,24 @@ function simulation(session,order){
  const stage=!safe?'on_hold':elapsed>=180?'delivered':elapsed>=90?'shipped':elapsed>=30?'processing':'submitted';
  return {reference:ref,stage,startedAt:started,tracking:elapsed>=90&&safe?'SIM-TRACK-'+ref.slice(4):null,simulatedFunding:true};
 }
-async function reconcile(stripe,s){
- if(s.livemode!==false||s.metadata?.kind!=='cj_cart'||s.status!=='complete'||s.payment_status!=='paid')return;
- if(s.metadata?.sandbox_order_registered!=='true'){
-  await stripe.checkout.sessions.update(s.id,{metadata:{sandbox_order_registered:'true'}});
- }
+async function reconcile(stripe,s,webhook=false){
+ if(s.livemode!==false||s.metadata?.kind!=='cj_cart'||s.status!=='complete'||s.payment_status!=='paid')return s;
+ const metadata={};
+ if(s.metadata?.sandbox_order_registered!=='true')metadata.sandbox_order_registered='true';
+ if(webhook&&s.metadata?.fulfillment_test_received!=='true')metadata.fulfillment_test_received='true';
+ if(Object.keys(metadata).length)return stripe.checkout.sessions.update(s.id,{metadata});
+ return s;
+}
+async function startSimulation(stripe,s,o){
+ if(s.metadata?.simulation_started_at||!['awaiting_stripe_funds','funding_method_required'].includes(o.status))return s;
+ // Stable timestamp and idempotency key across concurrent requests. Uses paid charge time.
+ const pi=await stripe.paymentIntents.retrieve(typeof s.payment_intent==='string'?s.payment_intent:s.payment_intent.id);
+ if(pi.status!=='succeeded'||pi.livemode!==false)return s;
+ return stripe.checkout.sessions.update(s.id,{metadata:{simulation_started_at:String(pi.created)}},{idempotencyKey:'sc-sandbox-auto-v2-'+s.id});
+}
+async function orderDetails(stripe,s,o){
+ const lines=await stripe.checkout.sessions.listLineItems(s.id,{limit:100});
+ return {...o,registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,o),items:lines.data.map(l=>({name:l.description,quantity:l.quantity,amount:l.amount_total})),confirmation:{subject:'Southern Cart Co. — TEST order '+s.id.slice(-10),body:'Your sandbox payment was recorded. This is a simulated order; no merchandise will ship.',sent:false}};
 }
 async function raw(req){
  if(Buffer.isBuffer(req.body))return req.body;
@@ -57,17 +71,29 @@ export default async function handler(req,res){
   try{
    const {user}=await requireAdminSession(req);
    const body=req.body&&typeof req.body==='object'&&!Buffer.isBuffer(req.body)?req.body:JSON.parse((await raw(req)).toString('utf8'));
-   if(body.action!=='simulate'||typeof body.sessionId!=='string'||!/^cs_test_[A-Za-z0-9]+$/.test(body.sessionId))return res.status(400).json({error:'Invalid sandbox simulation request'});
-   const s=await stripe.checkout.sessions.retrieve(body.sessionId);
-   if(s.livemode!==false||s.metadata?.kind!=='cj_cart'||s.metadata?.owner!==user.id)return res.status(403).json({error:'Test order access denied'});
+   if(!['simulate','sync','cancel','refund'].includes(body.action)||typeof body.sessionId!=='string'||!/^cs_test_[A-Za-z0-9]+$/.test(body.sessionId))return res.status(400).json({error:'Invalid sandbox order action'});
+   let s=await stripe.checkout.sessions.retrieve(body.sessionId);
+   if(s.livemode!==false||s.metadata?.kind!=='cj_cart'||s.metadata?.owner!==user.id||s.status!=='complete'||s.payment_status!=='paid')return res.status(403).json({error:'Test order access denied'});
+   s=await reconcile(stripe,s);
    const status=await inspect(stripe,s);
-   if(!['awaiting_stripe_funds','funding_method_required'].includes(status.status))return res.status(409).json({error:'Order is on hold. Cannot simulate fulfillment.'});
-   await reconcile(stripe,s);
-   if(!s.metadata?.simulation_started_at){
-    // All simultaneous requests use the same idempotency key; Stripe accepts at most one matching update.
-    // A stable simulated order reference means repeated requests never create another order.
-    await stripe.checkout.sessions.update(s.id,{metadata:{simulation_started_at:String(Math.floor(Date.now()/1000))}},{idempotencyKey:'sc-sandbox-simulation-'+s.id});
+   if(body.action==='cancel'||body.action==='refund'){
+    if(body.confirm!==true)return res.status(400).json({error:'Confirm the sandbox cancellation or refund'});
+    await stripe.checkout.sessions.update(s.id,{metadata:{sandbox_cancel_requested:'true'}});
+    if(body.action==='refund'){
+     const id=typeof s.payment_intent==='string'?s.payment_intent:s.payment_intent?.id;
+     const pi=await stripe.paymentIntents.retrieve(id,{expand:['latest_charge']});
+     const c=pi.latest_charge;
+     if(pi.livemode!==false||pi.status!=='succeeded'||!c||typeof c==='string'||c.disputed)return res.status(409).json({error:'Payment cannot be safely refunded'});
+     const existing=await stripe.refunds.list({charge:c.id,limit:100});
+     if(existing.data.some(r=>['pending','requires_action','succeeded'].includes(r.status)))return res.status(409).json({error:'A refund already exists; review in Stripe.'});
+     if(c.amount_refunded>0)return res.status(409).json({error:'Payment already partially or fully refunded'});
+     const refund=await stripe.refunds.create({payment_intent:pi.id,reason:'requested_by_customer'},{idempotencyKey:'sc-test-refund-'+s.id});
+     return res.status(200).json({ok:true,refundStatus:refund.status,mode:'sandbox'});
+    }
+    return res.status(200).json({ok:true,mode:'sandbox'});
    }
+   if(body.action==='simulate'&&!['awaiting_stripe_funds','funding_method_required'].includes(status.status))return res.status(409).json({error:'Order is on hold. Cannot simulate fulfillment.'});
+   await startSimulation(stripe,s,status);
    return res.status(200).json({ok:true,mode:'simulation'});
   }catch(e){return fail(res,e)}
  }
@@ -79,10 +105,10 @@ export default async function handler(req,res){
   if(event.livemode!==false)return res.status(400).json({error:'Live events prohibited'});
   if(!['checkout.session.completed','checkout.session.async_payment_succeeded'].includes(event.type))return res.status(200).json({received:true});
   try{
-   const s=await stripe.checkout.sessions.retrieve(event.data.object.id);
+   let s=await stripe.checkout.sessions.retrieve(event.data.object.id);
    if(s.livemode===false&&s.metadata?.kind==='cj_cart'&&s.status==='complete'&&s.payment_status==='paid'){
     // Repeat delivery is harmless: a monotonic receipt marker, not a purchase.
-    if(s.metadata?.fulfillment_test_received!=='true'||s.metadata?.sandbox_order_registered!=='true')await stripe.checkout.sessions.update(s.id,{metadata:{fulfillment_test_received:'true',sandbox_order_registered:'true'}});
+    s=await reconcile(stripe,s,true);await startSimulation(stripe,s,await inspect(stripe,s));
    }
    return res.status(200).json({received:true});
   }catch{console.error('Sandbox fulfillment webhook verification failed');return res.status(502).json({error:'Temporary verification failure'})}
@@ -92,7 +118,7 @@ export default async function handler(req,res){
   const {user}=await requireAdminSession(req);
   const sessions=await stripe.checkout.sessions.list({limit:40,status:'complete'});
   const carts=sessions.data.filter(s=>s.livemode===false&&s.metadata?.kind==='cj_cart'&&s.metadata?.owner===user.id).slice(0,10);
-  const orders=await Promise.all(carts.map(async s=>{try{const o=await inspect(stripe,s);return {...o,registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,o)}}catch{return {sessionId:s.id,created:s.created,total:s.amount_total,status:'verification_unavailable',registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,{status:'verification_unavailable'})}}}));
+  const orders=await Promise.all(carts.map(async s=>{try{const o=await inspect(stripe,s);return await orderDetails(stripe,s,o)}catch{return {sessionId:s.id,created:s.created,total:s.amount_total,status:'verification_unavailable',registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,{status:'verification_unavailable'})}}}));
   return res.status(200).json({mode:'sandbox',supplierPaymentsEnabled:false,webhookConfigured:Boolean(process.env.STRIPE_FULFILLMENT_WEBHOOK_SECRET),orders});
  }catch(e){return fail(res,e)}
 }
