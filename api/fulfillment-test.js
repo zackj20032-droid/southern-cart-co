@@ -2,6 +2,7 @@ import Stripe from 'stripe';
 import {createHash} from 'node:crypto';
 import {requireAdminSession,fail} from './_lib/admin.js';
 import {emailState,sendDueEmails} from './_lib/order-notifications.js';
+import {readDelivery,buildDeliveryPayloads} from './_lib/delivery-payload.js';
 import {checkSupplier} from './_lib/supplier-guard.js';
 import {businessSettings,simulationGate} from './_lib/business-settings.js';
 
@@ -60,6 +61,10 @@ export async function startSimulation(stripe,s,o,settings=null,manual=false){
  if(s.metadata?.simulation_started_at)return s;
  const policy=settings||await businessSettings();
  if(simulationGate(s,o,policy,manual))return s;
+ if(s.metadata?.delivery_guard_v1==='true'){
+  const address=readDelivery(s);
+  if(!address.ok)return stripe.checkout.sessions.update(s.id,{metadata:{delivery_check:'hold',delivery_reason:address.reason}});
+ }
  if(s.metadata?.supplier_guard_v1==='true'){
   const last=Number(s.metadata?.supplier_check_at||0);
   if(!manual&&s.metadata?.supplier_check_state==='hold'&&Date.now()/1000-last<240)return s;
@@ -67,6 +72,12 @@ export async function startSimulation(stripe,s,o,settings=null,manual=false){
   s=await stripe.checkout.sessions.update(s.id,{metadata:{supplier_check_state:check.ok?'verified':'hold',supplier_check_reason:check.reason,supplier_check_at:String(Math.floor(Date.now()/1000))}});
   if(!check.ok)return s;
   s=await stripe.checkout.sessions.retrieve(s.id);
+  if(s.metadata?.delivery_guard_v1==='true'){
+   const prepared=buildDeliveryPayloads(s,check);
+   if(!prepared.ok)return stripe.checkout.sessions.update(s.id,{metadata:{delivery_check:'hold',delivery_reason:prepared.reason}});
+   // Validate the complete CJ payload locally. Never call CJ order submission here.
+   s=await stripe.checkout.sessions.update(s.id,{metadata:{delivery_check:'prepared',delivery_reason:'Recipient and warehouse payload validated locally'}});
+  }
   const fresh=await inspect(stripe,s);
   if(simulationGate(s,fresh,policy,manual))return s;
  }
@@ -81,7 +92,7 @@ export async function notify(stripe,s,o,settings=null){
 async function orderDetails(stripe,s,o){
  const lines=await stripe.checkout.sessions.listLineItems(s.id,{limit:100});
  const policy=await businessSettings().catch(()=>null);
- return {...o,registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,o),emails:policy?.auto_emails?emailState(s,o,simulation(s,o)):{...emailState(s,o,simulation(s,o)),enabled:false,due:[]},simulationBlock:policy?(simulationGate(s,o,policy)||(s.metadata?.supplier_check_state==='hold'?s.metadata.supplier_check_reason:null)):'Settings unavailable',supplierCheck:s.metadata?.supplier_check_state||'not_checked',supplierReason:s.metadata?.supplier_check_reason||null,items:lines.data.map(l=>({name:l.description,quantity:l.quantity,amount:l.amount_total})),confirmation:{subject:'Southern Cart Co. — TEST order '+s.id.slice(-10),body:o.status==='refunded'?'Your sandbox payment was fully refunded. No merchandise will ship.':o.status==='refund_pending'?'Your sandbox refund is pending. Simulated fulfillment is on hold.':'Your sandbox payment was recorded. This is a simulated order; no merchandise will ship.',sent:false}};
+ return {...o,registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,o),emails:policy?.auto_emails?emailState(s,o,simulation(s,o)):{...emailState(s,o,simulation(s,o)),enabled:false,due:[]},simulationBlock:policy?(simulationGate(s,o,policy)||(s.metadata?.delivery_check==='hold'?s.metadata.delivery_reason:null)||(s.metadata?.supplier_check_state==='hold'?s.metadata.supplier_check_reason:null)):'Settings unavailable',deliveryCheck:s.metadata?.delivery_check||'not_checked',deliveryReason:s.metadata?.delivery_reason||null,supplierCheck:s.metadata?.supplier_check_state||'not_checked',supplierReason:s.metadata?.supplier_check_reason||null,items:lines.data.map(l=>({name:l.description,quantity:l.quantity,amount:l.amount_total})),confirmation:{subject:'Southern Cart Co. — TEST order '+s.id.slice(-10),body:o.status==='refunded'?'Your sandbox payment was fully refunded. No merchandise will ship.':o.status==='refund_pending'?'Your sandbox refund is pending. Simulated fulfillment is on hold.':'Your sandbox payment was recorded. This is a simulated order; no merchandise will ship.',sent:false}};
 }
 async function raw(req){
  if(Buffer.isBuffer(req.body))return req.body;
