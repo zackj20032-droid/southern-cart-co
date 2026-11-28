@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {eligibleAddress,fixedRecipient} from './cj-sandbox-handler.js';
+import {eligibleAddress,fixedRecipient,snapshot,saveSnapshot,origins} from './cj-progress.js';
 import {inspect} from '../fulfillment-test.js';
 import {checkSupplier} from './supplier-guard.js';
 import {buildDeliveryPayloads} from './delivery-payload.js';
@@ -12,7 +12,7 @@ export function autoCjEligible(s,policy){
  return policy?.auto_simulation===true&&s.livemode===false&&s.status==='complete'&&s.payment_status==='paid'&&s.metadata?.kind==='cj_cart'&&s.metadata?.cj_auto_v1==='true'&&eligibleAddress(s);
 }
 export async function autoCjSandbox(stripe,s,policy,nonce){
- if(process.env.VERCEL_ENV!=='preview'||process.env.STRIPE_CHECKOUT_TEST_ENABLED!=='true'||!/^(sk|rk)_test_/.test(process.env.STRIPE_SECRET_KEY||'')||!autoCjEligible(s,policy)||typeof nonce!=='string'||!/^[0-9a-f-]{36}$/i.test(nonce))return {state:'skipped'};
+ if(process.env.VERCEL_ENV!=='preview'||process.env.STRIPE_CHECKOUT_TEST_ENABLED!=='true'||!/^(sk|rk)_test_/.test(process.env.STRIPE_SECRET_KEY||'')||!eligibleAddress(s)||typeof nonce!=='string'||!/^[0-9a-f-]{36}$/i.test(nonce))return {state:'skipped'};
  const hash=createHash('sha256').update(s.id).digest('hex');
  const ledger=async(action,row={},extra={})=>{
   const r=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json','x-sc-worker-secret':process.env.SC_SANDBOX_WORKER_SECRET},body:JSON.stringify({p_nonce:nonce,p_action:action,p_owner:s.metadata.owner,p_hash:hash,p_ref:row.reference,p_origin:row.origin,...extra}),signal:AbortSignal.timeout(10000),redirect:'error'});
@@ -21,16 +21,18 @@ export async function autoCjSandbox(stripe,s,policy,nonce){
  const rows=await ledger('list');
  if(!Array.isArray(rows))throw Error('CJ ledger response invalid');
  const reconcile=async(row)=>{
-  if(row.state==='verified'&&row.cj_status==='CREATED')return true;
   try{
    const d=await cj('/shopping/order/getOrderDetail',{orderId:row.cj_order_id||row.reference});
    if(!d||![1,'1',true].includes(d.isSandbox)||d.orderNum!==row.reference||!safeId(d.orderId))return false;
-   const status=typeof d.orderStatus==='string'&&/^[A-Z_]{1,50}$/.test(d.orderStatus)?d.orderStatus:'UNKNOWN';
-   return await ledger('verified',row,{p_id:d.orderId,p_status:status})===true;
+   const verified=snapshot(s,d,row);if(!verified)return false;
+   if(await ledger('verified',row,{p_id:d.orderId,p_status:verified.status})!==true)return false;
+   await saveSnapshot(stripe,s,row.origin,verified);return true;
   }catch{return false;}
  };
  // Existing claims, even uncertain ones, can only be reconciled, never resubmitted.
- for(const row of rows)await reconcile(row);
+ let synced=0;for(const row of rows)if(await reconcile(row))synced++;
+ if(origins(s).length&&origins(s).every(origin=>rows.some(r=>r.origin===origin)))return {state:synced===rows.length?'synced':'review',synced};
+ if(!autoCjEligible(s,policy))return {state:'status_only',synced};
  const fresh=await stripe.checkout.sessions.retrieve(s.id);
  const currentPolicy=await businessSettings();
  const o=await inspect(stripe,fresh);
