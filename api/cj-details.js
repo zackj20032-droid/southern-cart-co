@@ -28,8 +28,8 @@ export default async function handler(req,res){
   const pid=String(req.query.pid||'').trim(),vid=String(req.query.vid||'').trim();
   if(!/^[\w-]{8,200}$/.test(pid)||!/^[\w-]{8,200}$/.test(vid))return res.status(400).json({error:'Choose a product and variant'});
   const p=await cj('/product/query',{pid});
-  if(!p||String(p.pid)!==pid)return res.status(502).json({error:'CJ did not return the requested product details'});
-  const v=Array.isArray(p.variants)?p.variants.find(v=>String(v.vid)===vid):null;
+  if(!p||String(p.pid).toLowerCase()!==pid.toLowerCase())return res.status(502).json({error:'CJ did not return the requested product details'});
+  const v=Array.isArray(p.variants)?p.variants.find(v=>String(v.vid).toLowerCase()===vid.toLowerCase()):null;
   const html=String(p.description||'');
   const embedded=[...html.matchAll(/<img\b[^>]*?\b(?:src|data-src)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)].map(m=>decode(m[1]||m[2]||m[3]||''));
   const images=imageList(v?.variantImage,p.bigImage,p.productImage,p.productImageSet||[],embedded);
@@ -47,6 +47,22 @@ export default async function handler(req,res){
    if(Array.isArray(stock))inventory=stock.filter(x=>typeof x.countryCode==='string'&&x.totalInventoryNum!=null&&Number.isFinite(Number(x.totalInventoryNum))).map(x=>({country:x.countryCode,warehouse:plain(x.areaEn),total:Number(x.totalInventoryNum),cj:x.cjInventoryNum!=null&&Number.isFinite(Number(x.cjInventoryNum))?Number(x.cjInventoryNum):null,factory:x.factoryInventoryNum!=null&&Number.isFinite(Number(x.factoryInventoryNum))?Number(x.factoryInventoryNum):null}));
    else warnings.push('Inventory response unavailable.');
   }catch{warnings.push('CJ inventory could not be checked.')}
+  if(/size|clothing|apparel|shoe|footwear/i.test(String(p.productKeyEn||'')+' '+String(p.categoryName||''))){
+   try{
+    const chart=await cj('/product/sizeChart/query',{pid});
+    if(chart?.configured&&Array.isArray(chart.chartData)){
+     const lines=chart.chartData.slice(0,100).map(row=>{
+      const areas=(Array.isArray(row.areaValues)?row.areaValues:[]).filter(a=>a.value).map(a=>plain(a.country)+': '+plain(a.value));
+      const measurements=(Array.isArray(row.paramValues)?row.paramValues:[]).filter(m=>m.main||m.sub).map(m=>{
+       const units=m.unitCode==='g'?['g','lb']:!m.unitCode?['cm','in']:['',''];
+       return plain(m.paramName)+': '+[m.main?plain(m.main)+(units[0]?' '+units[0]:''):'',m.sub&&units[1]?plain(m.sub)+' '+units[1]:''].filter(Boolean).join(' / ');
+      });
+      return [plain(row.baseValue),...areas,...measurements].filter(Boolean).join(' | ');
+     }).filter(Boolean);
+     if(lines.length)specs.push('CJ size guide:\n'+lines.join('\n'));
+    }
+   }catch{warnings.push('Structured size chart unavailable; any size chart photos supplied by CJ are retained.')}
+  }
   return res.status(200).json({name:plain(p.productNameEn),description:plain(html),specifications:specs,images,category:plain(p.categoryName),variantLabel:plain(v?.variantKey),inventory,warnings,checkedAt:new Date().toISOString()});
  }catch(e){return fail(res,e)}
 }
