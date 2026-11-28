@@ -59,8 +59,9 @@ export default async function handler(req, res) {
       const q=await quoteCart(client,items,zip,country);
       if(signature(q)!==session.metadata.cart_hash)throw bad('Product price or availability changed. Close checkout and reopen it.',409);
       const amount=String(Math.round(q.shipping*100));
+      const costSnapshot={cost_version:'1',cj_product_cents:String(q.supplierProductCents),cj_freight_cents:String(q.supplierFreightCents),cj_quote_at:q.quotedAt};
       const changed=session.metadata.shipping_cents!==amount||session.metadata.zip!==zip;
-      if(changed)await stripe.checkout.sessions.update(sessionId,{shipping_options:[shippingOption(q.shipping)],metadata:{zip,shipping_cents:amount}});
+      await stripe.checkout.sessions.update(sessionId,{...(changed?{shipping_options:[shippingOption(q.shipping)]}:{}),metadata:{zip,shipping_cents:amount,...costSnapshot}});
       return res.status(200).json({shipping:q.shipping,subtotal:q.subtotal,zip,changed});
     }
     if(body.action==='quote'){
@@ -70,7 +71,7 @@ export default async function handler(req, res) {
     if(body.action!=='cart'&&body.action!=='sample')throw bad('Choose a checkout test');
     const isCart=body.action==='cart';
     const q=isCart?await quoteCart(client,body.items,body.zip,'US'):null;
-    const metadata=isCart?{owner:userId,kind:'cj_cart',auto_email_v1:'true',cart_hash:signature(q),zip:q.zip,shipping_cents:String(Math.round(q.shipping*100)),...Object.fromEntries(q.items.map((i,n)=>['cart_'+n,i.id+':'+i.qty]))}:{owner:userId,kind:'sample'};
+    const metadata=isCart?{owner:userId,kind:'cj_cart',auto_email_v1:'true',cost_version:'1',cj_product_cents:String(q.supplierProductCents),cj_freight_cents:String(q.supplierFreightCents),cj_quote_at:q.quotedAt,cart_hash:signature(q),zip:q.zip,shipping_cents:String(Math.round(q.shipping*100)),...Object.fromEntries(q.items.map((i,n)=>['cart_'+n,i.id+':'+i.qty]))}:{owner:userId,kind:'sample'};
     const params={
       ui_mode:'form',mode:'payment',billing_address_collection:'required',
       phone_number_collection:{enabled:false},automatic_tax:{enabled:true},submit_type:'auto',
