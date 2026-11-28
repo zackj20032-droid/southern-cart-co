@@ -54,3 +54,10 @@ export async function freight(items,zip,origin){
  if(!methods.length)throw Error('No verified CJ shipping method available for this cart');
  return methods;
 }
+
+// Only this method may submit CJ sandbox orders. Never retry a mutating request.
+export async function createCjSandboxOrder(payload){
+ if(process.env.VERCEL_ENV!=='preview'||process.env.STRIPE_CHECKOUT_TEST_ENABLED!=='true'||!/^(sk|rk)_test_/.test(process.env.STRIPE_SECRET_KEY||'')||payload?.isSandbox!==1||payload?.payType!==3||payload?.shippingCustomerName!=='Southern Cart Test'||payload?.shippingPhone!=='2125550100'||payload?.shippingZip!=='10118'||payload?.shippingAddress!=='350 5th Avenue'||payload?.shippingCity!=='New York'||payload?.shippingProvince!=='NY'||payload?.shippingAddress2!==''||payload?.email)throw Error('Sandbox order safety check failed');
+ const access=await token();
+ return jsonFetch(BASE+'/shopping/order/createOrderV2',{method:'POST',headers:{'CJ-Access-Token':access,'Content-Type':'application/json'},body:JSON.stringify(payload)});
+}
