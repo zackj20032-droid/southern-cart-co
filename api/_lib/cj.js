@@ -12,7 +12,7 @@ async function jsonFetch(url, options={}){
   if(!r.ok||data.result===false||data.success===false){
    console.warn('CJ API request failed',{endpoint:new URL(url).pathname,status:r.status,code:data.code,requestId:data.requestId});
    const limited=r.status===429||String(data.code)==='1600200';
-   throw Object.assign(Error(limited?'CJ is rate-limiting requests. Please retry shortly.':'CJ request failed'+(data.code?' (code '+data.code+')':'')+'.'),{status:limited?429:502,cjRateLimited:limited});
+   throw Object.assign(Error(limited?'CJ is rate-limiting requests. Please retry shortly.':'CJ request failed'+(data.code?' (code '+data.code+')':'')+'.'),{status:limited?429:502,cjRateLimited:limited,cjCode:String(data.code||'')});
   }
   return data.data;
  }finally{clearTimeout(timeout)}
