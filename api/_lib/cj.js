@@ -74,3 +74,10 @@ export async function simulateCjSandboxStep(orderId,step){
  const access=await token();
  return jsonFetch(BASE+path,{method:'POST',headers:{'CJ-Access-Token':access,'Content-Type':'application/json'},body:JSON.stringify(body)});
 }
+
+// Confirm only the exact verified CJ sandbox order; no balance-payment endpoint.
+export async function confirmCjSandboxOrder(d,reference){
+ if(process.env.VERCEL_ENV!=='preview'||process.env.STRIPE_CHECKOUT_TEST_ENABLED!=='true'||!/^(sk|rk)_test_/.test(process.env.STRIPE_SECRET_KEY||'')||![1,'1',true].includes(d?.isSandbox)||d.orderNum!==reference||!/^SC-[0-9a-f]{30}-(CN|US)$/.test(reference)||!['CREATED','IN_CART'].includes(d.orderStatus)||typeof d.orderId!=='string'||!/^[A-Za-z0-9_-]{1,200}$/.test(d.orderId))throw Error('Verified sandbox confirmation required');
+ const access=await token();
+ return jsonFetch(BASE+'/shopping/order/confirmOrder',{method:'PATCH',headers:{'CJ-Access-Token':access,'Content-Type':'application/json'},body:JSON.stringify({orderId:d.orderId})});
+}
