@@ -6,10 +6,10 @@ function addressKey(address){
  return JSON.stringify([address.country,address.line1,address.line2||'',address.city,address.state,address.postal_code]);
 }
 function EmbeddedForm({token,request}){
- const target=useRef(null),[error,setError]=useState(''),[status,setStatus]=useState('Loading Stripe sandbox…'),[quote,setQuote]=useState(null);
+ const target=useRef(null),[error,setError]=useState(''),[status,setStatus]=useState('Loading Stripe sandbox…'),[quote,setQuote]=useState(null),[stripeTotal,setStripeTotal]=useState('');
  const isCart=request.action==='cart';
  useEffect(()=>{
-  const controller=new AbortController();let disposed=false,form,confirming=false,actions,sessionId,quotedAddress='',observedAddress='',updating=false;
+  const controller=new AbortController();let disposed=false,form,confirming=false,actions,sessionId,quotedAddress='',observedAddress='',observedDetails=null,updating=false,verifiedAt=0;
   const post=async body=>{
    const response=await fetch('/api/create-checkout-session',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify(body),signal:controller.signal});
    const j=await response.json();if(!response.ok)throw Error(j.error||'Checkout unavailable');return j;
@@ -18,19 +18,20 @@ function EmbeddedForm({token,request}){
    const key=addressKey(address);
    if(!key)throw Error('Complete your US delivery address first.');
    if(updating)throw Error('Delivery quote is updating. Try again.');
-   if(!force&&quotedAddress===key)return {changed:false};
+   if(!force&&quotedAddress===key&&Date.now()-verifiedAt<60000)return {changed:false};
    updating=true;quotedAddress='';setError('');setStatus('Checking current CJ shipping…');
    let update;
    try{
-    const result=await actions.runServerUpdate(async()=>{update=await post({action:'shipping',sessionId,address});});
+    const result=await actions.runServerUpdate(async()=>{update=await post({action:'shipping',sessionId,address});return {type:'object',value:update};});
     if(result.type!=='success'||!update)throw Error(result.error?.message||'Shipping update failed');
     if(disposed)return {changed:true};
     setQuote(q=>({...q,shipping:update.shipping,subtotal:update.subtotal,zip:update.zip}));
     if(observedAddress!==key){setStatus('Delivery address changed. Review your address again.');throw Error('Delivery address changed. Try again.');}
-    quotedAddress=key;setStatus('CJ delivery verified. Review the total before paying.');
+    quotedAddress=key;verifiedAt=Date.now();showTotal(actions.getSession());setStatus('CJ delivery verified. Review the total before paying.');
     return update;
    }finally{updating=false;}
   }
+  function showTotal(session){const amount=session?.total?.total?.amount;if(amount!=null&&!disposed)setStripeTotal(String(amount));}
   async function mount(){
    try{
     const key=import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY||'';
@@ -39,16 +40,20 @@ function EmbeddedForm({token,request}){
     const json=await post(request);if(disposed)return;
     sessionId=json.session_id;setQuote(json.quote);
     const stripe=window.Stripe(key);
-    const checkout=stripe.initCheckoutFormSdk({clientSecret:Promise.resolve(json.client_secret),appearance});
+    const checkout=await stripe.initCheckoutFormSdk({clientSecret:json.client_secret,appearance});
     form=checkout.createForm({layout:'expanded',...(isCart?{expressCheckout:{paymentMethods:{applePay:'never',googlePay:'never',link:'never'}}}:{})});
     const result=await checkout.loadActions();if(disposed)return;
     if(result.type!=='success')throw Error('Stripe could not initialize checkout actions');
     actions=result.actions;
-    if(isCart)checkout.on('change',session=>{
+    showTotal(actions.getSession());
+    form.on('change',event=>{
      if(disposed)return;
-     const address=session.shippingAddress?.address;
-     observedAddress=addressKey(address);
-     if(!observedAddress){quotedAddress='';return;}
+     showTotal(actions.getSession());
+     if(!isCart)return;
+     const details=event?.value?.shippingAddress;
+     const address=details?.address||details;
+     if(event?.status?.shippingAddress?.complete!==true||!addressKey(address)){observedAddress='';observedDetails=null;quotedAddress='';return;}
+     observedAddress=addressKey(address);observedDetails=address;
      if(observedAddress===quotedAddress||updating||confirming)return;
      refresh(address).catch(e=>{if(!disposed){setStatus('Delivery not verified. Payment is blocked.');setError(e.message);}});
     });
@@ -58,16 +63,19 @@ function EmbeddedForm({token,request}){
      confirming=true;setError('');
      try{
       if(isCart){
-       const address=actions.getSession().shippingAddress?.address;
-       observedAddress=addressKey(address);
-       const update=await refresh(address,true);
-       if(disposed)return;
-       if(update.changed){setError('Shipping changed. Review your updated total, then tap Pay again.');return;}
-       if(quotedAddress!==addressKey(actions.getSession().shippingAddress?.address))throw Error('Address changed. Review delivery before paying.');
+       const address=observedDetails;
+       if(!address||!observedAddress)throw Error('Complete your shipping address first.');
+       if(quotedAddress!==observedAddress||Date.now()-verifiedAt>=60000){
+        await refresh(address,true);
+        setError('Delivery verified. Review your total, then tap Pay again.');
+        return;
+       }
       }
-      const confirmation=await actions.confirm({formConfirmEvent:event});
+      showTotal(actions.getSession());
+      setStatus('Submitting sandbox payment…');
+      const confirmation=await actions.confirm({formConfirmEvent:event,redirect:'if_required'});
       if(!disposed&&confirmation?.type==='error')setError(confirmation.error?.message||'Payment confirmation failed');
-      else if(!disposed)setStatus('Sandbox payment submitted. No store order or CJ fulfillment was created.');
+      else if(!disposed){setStatus('Sandbox payment submitted. Check the admin fulfillment dashboard for verified payment status.');}
      }catch(e){if(!disposed){setError(e.message||'Payment confirmation failed');setStatus('Payment not confirmed. Review checkout.');}}
      finally{confirming=false;}
     });
@@ -78,7 +86,7 @@ function EmbeddedForm({token,request}){
   mount();
   return()=>{disposed=true;controller.abort();try{if(form?.destroy)form.destroy();else form?.unmount?.();}catch{}};
  },[token,request,isCart]);
- return <><p role="status">{status}</p>{quote&&<div className="quote-receipt"><div><span>Merchandise</span><b>{cash(quote.subtotal)}</b></div><div><span>Delivery to {quote.zip}</span><b>{cash(quote.shipping)}</b></div><div><strong>Before sales tax</strong><strong>{cash(quote.subtotal+quote.shipping)}</strong></div></div>}{error&&<p className="error" role="alert">{error}</p>}<div id="checkout-form" ref={target}/></>;
+ return <><p role="status">{status}</p>{stripeTotal&&<p><strong>Stripe total: {stripeTotal}</strong></p>}{quote&&<div className="quote-receipt"><div><span>Merchandise</span><b>{cash(quote.subtotal)}</b></div><div><span>Delivery to {quote.zip}</span><b>{cash(quote.shipping)}</b></div><div><strong>Before sales tax</strong><strong>{cash(quote.subtotal+quote.shipping)}</strong></div></div>}{error&&<p className="error" role="alert">{error}</p>}<div id="checkout-form" ref={target}/></>;
 }
 export default function StripeCheckoutTest({token,items=[],zip=''}) {
  const [request,setRequest]=useState(null),panel=useRef(null);
