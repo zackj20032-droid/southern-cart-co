@@ -24,13 +24,15 @@ export async function checkSupplier(s){
    const rows=Array.isArray(raw)?raw.filter(r=>r.countryCode===x.origin):[];
    if(!rows.length||!rows.every(r=>r.cjInventoryNum!=null&&Number.isSafeInteger(Number(r.cjInventoryNum))&&Number(r.cjInventoryNum)>=0)||rows.reduce((n,r)=>n+Number(r.cjInventoryNum),0)<x.qty)return {ok:false,reason:'CJ stock insufficient or unverified'};
   }
-  let shipping=0;
+  let shipping=0;const groups=[];
   for(const origin of new Set(lines.map(x=>x.origin))){
-   const q=await freight([...stockGroups.values()].filter(x=>x.origin===origin).map(x=>({vid:x.vid,qty:x.qty})),s.metadata.zip,origin);
+   const items=[...stockGroups.values()].filter(x=>x.origin===origin).map(x=>({vid:x.vid,qty:x.qty}));
+   const q=await freight(items,s.metadata.zip,origin);
    if(!q.length||!Number.isFinite(q[0].price)||q[0].price<=0)return {ok:false,reason:'CJ freight unavailable'};
    shipping+=Math.round(q[0].price*100);
+   groups.push({origin,logisticName:q[0].name,items});
   }
   if(products>Number(s.metadata.cj_product_cents)||shipping>Number(s.metadata.cj_freight_cents))return {ok:false,reason:'Supplier costs increased after checkout',products,shipping};
-  return {ok:true,reason:'Current CJ stock and cost verified',products,shipping};
+  return {ok:true,reason:'Current CJ stock and cost verified',products,shipping,groups};
  }catch{return {ok:false,reason:'CJ verification unavailable'};}
 }
