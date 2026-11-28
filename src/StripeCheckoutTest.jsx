@@ -65,7 +65,7 @@ function EmbeddedForm({token,request}){
       if(isCart){
        const address=observedDetails;
        if(!address||!observedAddress)throw Error('Complete your shipping address first.');
-       if(quotedAddress!==observedAddress||Date.now()-verifiedAt>=60000){
+       if(quotedAddress!==observedAddress||Date.now()-verifiedAt>=15000){
         await refresh(address,true);
         setError('Delivery verified. Review your total, then tap Pay again.');
         return;
@@ -86,10 +86,10 @@ function EmbeddedForm({token,request}){
   mount();
   return()=>{disposed=true;controller.abort();try{if(form?.destroy)form.destroy();else form?.unmount?.();}catch{}};
  },[token,request,isCart]);
- return <><p role="status">{status}</p>{stripeTotal&&<p><strong>Stripe total: {stripeTotal}</strong></p>}{quote&&<div className="quote-receipt"><div><span>Merchandise</span><b>{cash(quote.subtotal)}</b></div><div><span>Delivery to {quote.zip}</span><b>{cash(quote.shipping)}</b></div><div><strong>Before sales tax</strong><strong>{cash(quote.subtotal+quote.shipping)}</strong></div></div>}{error&&<p className="error" role="alert">{error}</p>}<div id="checkout-form" ref={target}/></>;
+ return <><p role="status">{status}</p>{stripeTotal&&<p><strong>Stripe total: {stripeTotal}</strong></p>}{quote&&<div className="quote-receipt">{quote.promotion&&<div><span>{quote.promotion.code} ({quote.promotion.percent}% off merchandise)</span><b>−{cash(quote.discount)}</b></div>}<div><span>Merchandise</span><b>{cash(quote.subtotal)}</b></div><div><span>Delivery to {quote.zip}</span><b>{cash(quote.shipping)}</b></div><div><strong>Before sales tax</strong><strong>{cash(quote.subtotal+quote.shipping)}</strong></div></div>}{error&&<p className="error" role="alert">{error}</p>}<div id="checkout-form" ref={target}/></>;
 }
 export default function StripeCheckoutTest({token,items=[],zip=''}) {
- const [request,setRequest]=useState(null),panel=useRef(null);
+ const [request,setRequest]=useState(null),[promoCode,setPromoCode]=useState(''),[recoveryOptIn,setRecoveryOptIn]=useState(false),panel=useRef(null);
  const fingerprint=JSON.stringify(items);
  useEffect(()=>{setRequest(null)},[fingerprint,zip]);
  useEffect(()=>{if(request)panel.current?.scrollIntoView({block:'start',behavior:'auto'})},[request]);
@@ -97,7 +97,9 @@ export default function StripeCheckoutTest({token,items=[],zip=''}) {
  return <section ref={panel} className={request?'stripe-test-panel stripe-test-open':'stripe-test-panel'} aria-label="Administrator Stripe sandbox">
   <p>Administrator sandbox only. Cart tests include live CJ quotes but do not create or submit orders.</p>
   {request?<button type="button" className="btn secondary full" onClick={()=>setRequest(null)}>Close Stripe test</button>:<>
-   <button type="button" className="btn primary full" disabled={!items.length||!/^\d{5}$/.test(zip)} onClick={()=>setRequest({action:'cart',items:JSON.parse(fingerprint),zip})}>Test cart checkout with delivery</button>
+   <label>Sandbox promotion code (optional)<input maxLength={24} value={promoCode} onChange={e=>setPromoCode(e.target.value.toUpperCase())} placeholder="TEST10"/></label>
+   <label><input type="checkbox" checked={recoveryOptIn} onChange={e=>setRecoveryOptIn(e.target.checked)}/> Opt in to one sandbox checkout reminder (configured test inbox only)</label>
+   <button type="button" className="btn primary full" disabled={!items.length||!/^\d{5}$/.test(zip)} onClick={()=>setRequest({action:'cart',items:JSON.parse(fingerprint),zip,promoCode:promoCode.trim(),recoveryOptIn})}>Test cart checkout with delivery</button>
    {(!items.length||!/^\d{5}$/.test(zip))&&<p>Add a CJ product to your bag and enter a valid US delivery ZIP above.</p>}
    <button type="button" className="btn secondary full" onClick={()=>setRequest({action:'sample'})}>Test $10 sample (no delivery)</button>
   </>}
