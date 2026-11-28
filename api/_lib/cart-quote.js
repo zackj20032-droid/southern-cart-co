@@ -20,7 +20,27 @@ export async function quoteCart(client,items,zip,country='US'){
    if(!variants.has(d.pid))variants.set(d.pid,parseVariants(await cj('/product/variant/query',{pid:d.pid})));
    const v=variants.get(d.pid).find(v=>v.vid===d.vid);
    if(!v)reject('A CJ variant is unavailable',409);
-   verified.push({id:p.id,name:p.name,unitPrice:money(Number(p.price)),qty:i.qty,vid:v.vid,origin:d.origin});
+   let unitPrice=money(Number(p.price));
+   if(process.env.VERCEL_ENV==='preview'&&process.env.STRIPE_CHECKOUT_TEST_ENABLED==='true'){
+    // Check actual CJ-managed inventory at checkout, not factory inventory or cached stock.
+    const raw=await cj('/product/stock/queryByVid',{vid:v.vid});
+    const rows=Array.isArray(raw)?raw.filter(x=>x.countryCode===d.origin):[];
+    if(!rows.length||!rows.every(x=>x.cjInventoryNum!=null&&Number.isSafeInteger(Number(x.cjInventoryNum))&&Number(x.cjInventoryNum)>=0))reject('CJ warehouse stock cannot be verified. Try again later.',409);
+    const stock=rows.reduce((n,x)=>n+Number(x.cjInventoryNum),0);
+    if(stock<i.qty)reject('Not enough verified CJ warehouse stock for '+p.name,409);
+    // Preview-only price. Never change the shared catalog or use destination-dependent item pricing.
+    // Reference freight is for one unit to ZIP 40419, matching the original pricing strategy.
+    const {data:snapshot}=await client.from('sandbox_sync_catalog').select('checked_at,snapshot').eq('product_id',p.id).maybeSingle();
+    const snap=snapshot?.snapshot;
+    if(snapshot&&Date.now()-Date.parse(snapshot.checked_at)<3600000&&snap?.vid===v.vid&&snap?.origin===d.origin&&snap?.referenceZip==='40419'&&snap?.status==='available'&&snap?.latestCost===v.cost&&Number.isFinite(snap.recommended)&&snap.recommended>0){
+     unitPrice=money(snap.recommended);
+    }else{
+     const ref=await freight([{vid:v.vid,qty:1}],'40419',d.origin);
+     unitPrice=money(money(v.cost+ref[0].price)*2.5);
+    }
+    if(!Number.isFinite(unitPrice)||unitPrice<=0)reject('Supplier pricing could not be verified',409);
+   }
+   verified.push({id:p.id,name:p.name,unitPrice,qty:i.qty,vid:v.vid,origin:d.origin});
  }
  const shippingGroups=await Promise.all([...new Set(verified.map(v=>v.origin))].map(async origin=>{
    const methods=await freight(verified.filter(v=>v.origin===origin).map(v=>({vid:v.vid,qty:v.qty})),String(zip),origin);
