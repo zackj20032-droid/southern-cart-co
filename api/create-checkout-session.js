@@ -7,6 +7,7 @@ const countries = 'AG AI AW BB BL BM BQ BS BZ CR CW DM DO GD GL GP GT HN HT JM K
 
 const shippingOption = amount => ({ shipping_rate_data: { type: 'fixed_amount', display_name: 'CJ standard delivery', fixed_amount: { amount: Math.round(amount*100), currency: 'usd' }, tax_behavior: 'exclusive', tax_code: 'txcd_92010001' } });
 const signature = quote => createHash('sha256').update(JSON.stringify(quote.items.map(i=>[i.id,i.qty,Math.round(i.unitPrice*100)]))).digest('hex');
+const supplierSignature=q=>createHash('sha256').update(JSON.stringify(q.supplierLines)).digest('hex');
 const bad = (message,status=400)=>Object.assign(Error(message),{status});
 function readAddress(address) {
  const a=address||{};
@@ -56,7 +57,8 @@ export default async function handler(req, res) {
       if(session.livemode||session.status!=='open'||session.metadata?.owner!==userId||session.metadata?.kind!=='cj_cart')throw bad('Invalid or expired cart session',403);
       const {zip,country}=readAddress(body.address);
       const items=Object.keys(session.metadata).filter(k=>/^cart_\d+$/.test(k)).sort((a,b)=>Number(a.slice(5))-Number(b.slice(5))).map(k=>{const [id,qty]=session.metadata[k].split(':');return {id,qty:Number(qty)}});
-      const q=await quoteCart(client,items,zip,country);
+      const q=await quoteCart(client,items,zip,country,session.metadata.promo_code||'');
+      if(session.metadata.supplier_guard_v1==='true'&&supplierSignature(q)!==session.metadata.supplier_hash)throw bad('Supplier mapping changed. Reopen checkout.',409);
       if(signature(q)!==session.metadata.cart_hash)throw bad('Product price or availability changed. Close checkout and reopen it.',409);
       const amount=String(Math.round(q.shipping*100));
       const costSnapshot={cost_version:'1',cj_product_cents:String(q.supplierProductCents),cj_freight_cents:String(q.supplierFreightCents),cj_quote_at:q.quotedAt};
@@ -65,13 +67,13 @@ export default async function handler(req, res) {
       return res.status(200).json({shipping:q.shipping,subtotal:q.subtotal,zip,changed});
     }
     if(body.action==='quote'){
-      const q=await quoteCart(client,body.items,body.zip,body.country||'US');
+      const q=await quoteCart(client,body.items,body.zip,body.country||'US',body.promoCode||'');
       return res.status(200).json(q);
     }
     if(body.action!=='cart'&&body.action!=='sample')throw bad('Choose a checkout test');
     const isCart=body.action==='cart';
-    const q=isCart?await quoteCart(client,body.items,body.zip,'US'):null;
-    const metadata=isCart?{owner:userId,kind:'cj_cart',auto_email_v1:'true',cost_version:'1',cj_product_cents:String(q.supplierProductCents),cj_freight_cents:String(q.supplierFreightCents),cj_quote_at:q.quotedAt,cart_hash:signature(q),zip:q.zip,shipping_cents:String(Math.round(q.shipping*100)),...Object.fromEntries(q.items.map((i,n)=>['cart_'+n,i.id+':'+i.qty]))}:{owner:userId,kind:'sample'};
+    const q=isCart?await quoteCart(client,body.items,body.zip,'US',body.promoCode||''):null;
+    const metadata=isCart?{owner:userId,kind:'cj_cart',auto_email_v1:'true',supplier_guard_v1:'true',supplier_hash:supplierSignature(q),promo_code:q.promotion?.code||'',discount_cents:String(Math.round(q.discount*100)),recovery_opt_in:body.recoveryOptIn===true?'true':'false',cost_version:'1',cj_product_cents:String(q.supplierProductCents),cj_freight_cents:String(q.supplierFreightCents),cj_quote_at:q.quotedAt,cart_hash:signature(q),zip:q.zip,shipping_cents:String(Math.round(q.shipping*100)),...Object.fromEntries(q.supplierLines.map((i,n)=>['cart_'+n,[i.id,i.qty,i.pid,i.vid,i.origin].join(':')]))}:{owner:userId,kind:'sample'};
     const params={
       ui_mode:'form',mode:'payment',billing_address_collection:'required',
       phone_number_collection:{enabled:false},automatic_tax:{enabled:true},submit_type:'auto',
@@ -82,7 +84,7 @@ export default async function handler(req, res) {
       customer_creation:'always',return_url:origin+'/?stripe_test_return=1',
       metadata,
       line_items:isCart?q.items.map(i=>({quantity:i.qty,price_data:{currency:'usd',unit_amount:Math.round(i.unitPrice*100),tax_behavior:'exclusive',product_data:{name:i.name}}})):[{price,quantity:1}],
-      ...(isCart?{payment_method_types:['card'],shipping_options:[shippingOption(q.shipping)]}:{})
+      ...(isCart?{expires_at:Math.floor(Date.now()/1000)+1800,payment_method_types:['card'],shipping_options:[shippingOption(q.shipping)]}:{})
     };
     const session=await stripe.checkout.sessions.create(params);
     if(!session.client_secret||session.livemode!==false)throw bad('Sandbox session unavailable',502);
