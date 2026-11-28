@@ -1,0 +1,58 @@
+import Stripe from 'stripe';
+import {timingSafeEqual} from 'node:crypto';
+import {cj,parseVariants,freight,money} from './_lib/cj.js';
+import {inspect,reconcile,startSimulation,notify,simulation} from './fulfillment-test.js';
+import {emailState} from './_lib/order-notifications.js';
+function allowed(req){
+ const expected=process.env.SC_SANDBOX_WORKER_SECRET||'',actual=String(req.headers['x-sc-worker-secret']||'');
+ return process.env.VERCEL_ENV==='preview'&&process.env.STRIPE_CHECKOUT_TEST_ENABLED==='true'&&/^(sk|rk)_test_/.test(process.env.STRIPE_SECRET_KEY||'')&&expected.length>=32&&Buffer.byteLength(actual)===Buffer.byteLength(expected)&&timingSafeEqual(Buffer.from(actual),Buffer.from(expected));
+}
+async function catalog(p){
+ const base={id:p.id,checkedAt:new Date().toISOString(),vid:p.vid,origin:p.origin,previousCost:p.cost==null?null:Number(p.cost),retail:Number(p.price)};
+ try{
+  if(!p.pid||!p.vid||!['CN','US'].includes(p.origin))return {...base,status:'not_mapped'};
+  const variants=parseVariants(await cj('/product/variant/query',{pid:p.pid}));
+  const v=variants.find(x=>x.vid===p.vid);
+  if(!v)return {...base,status:'variant_unavailable'};
+  const raw=await cj('/product/stock/queryByVid',{vid:p.vid});
+  const rows=Array.isArray(raw)?raw.filter(x=>x.countryCode===p.origin):[];
+  const stock=rows.length&&rows.every(x=>x.cjInventoryNum!=null&&Number.isSafeInteger(Number(x.cjInventoryNum))&&Number(x.cjInventoryNum)>=0)?rows.reduce((n,x)=>n+Number(x.cjInventoryNum),0):null;
+  const base2={...base,latestCost:v.cost,stock,costChange:base.previousCost===null?null:money(v.cost-base.previousCost)};
+  if(stock===null)return {...base2,status:'stock_unknown'};
+  if(stock<=0)return {...base2,status:'out_of_stock'};
+  try{
+   const q=await freight([{vid:p.vid,qty:1}],'40419',p.origin);
+   const shipping=q[0].price,landed=money(v.cost+shipping),recommended=money(landed*2.5);
+   return {...base2,status:'available',referenceZip:'40419',shipping,landed,recommended};
+  }catch{return {...base2,status:'freight_unknown'};}
+ }catch{return {...base,status:'check_failed'}}
+}
+export default async function handler(req,res){
+ res.setHeader('Cache-Control','no-store');
+ if(req.method!=='POST'||!allowed(req))return res.status(403).json({error:'Forbidden'});
+ try{
+  const body=req.body||{};
+  if(body.kind==='catalog'){
+   const rows=body.products;
+   if(!Array.isArray(rows)||rows.length>1)return res.status(400).json({error:'Invalid catalog batch'});
+   const items=[];for(const p of rows)items.push(await catalog(p));
+   return res.status(200).json({worker:'sc-sandbox-v1',kind:'catalog',items});
+  }
+  if(body.kind!=='orders')return res.status(400).json({error:'Invalid worker task'});
+  const stripe=new Stripe(process.env.STRIPE_SECRET_KEY,{apiVersion:'2026-03-25.dahlia',maxNetworkRetries:1,timeout:10000});
+  const page=await stripe.checkout.sessions.list({limit:50,status:'complete',created:{gte:Math.floor(Date.now()/1000)-7*86400}});
+  const candidates=page.data.filter(s=>s.livemode===false&&s.metadata?.kind==='cj_cart'&&s.metadata?.auto_email_v1==='true'&&s.payment_status==='paid');
+  let checked=0,accepted=0,pending=0,errors=0;
+  // Bound each run. Rotate by minute bucket if many recent sandbox orders exist.
+  const offset=candidates.length?Math.floor(Date.now()/300000)*3%candidates.length:0;
+  const batch=[...candidates.slice(offset),...candidates.slice(0,offset)].slice(0,3);
+  for(let s of batch){
+   try{
+    s=await reconcile(stripe,s);const o=await inspect(stripe,s);s=await startSimulation(stripe,s,o);
+    const before=emailState(s,o,simulation(s,o));s=await notify(stripe,s,o);
+    const after=emailState(s,o,simulation(s,o));checked++;accepted+=Math.max(0,after.accepted.length-before.accepted.length);pending+=after.due.length;
+   }catch{errors++;}
+  }
+  return res.status(200).json({worker:'sc-sandbox-v1',kind:'orders',checked,accepted,pending,errors,candidates:candidates.length});
+ }catch(e){console.warn('Sandbox worker failed',{name:e.name});return res.status(502).json({error:'Worker failed'});}
+}
