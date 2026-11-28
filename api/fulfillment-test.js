@@ -8,7 +8,7 @@ export const config={api:{bodyParser:false}};
 const testStripe=()=>new Stripe(process.env.STRIPE_SECRET_KEY,{apiVersion:'2026-03-25.dahlia'});
 const allowed=()=>process.env.VERCEL_ENV==='preview'&&process.env.STRIPE_CHECKOUT_TEST_ENABLED==='true'&&/^(sk|rk)_test_/.test(process.env.STRIPE_SECRET_KEY||'');
 const cents=n=>Number.isInteger(n)?n:null;
-async function inspect(stripe,s){
+export async function inspect(stripe,s){
  const base={sessionId:s.id,created:s.created,total:cents(s.amount_total),tax:cents(s.total_details?.amount_tax),shipping:cents(s.total_details?.amount_shipping),status:'awaiting_payment',net:null,availableOn:null,webhookReceived:s.metadata?.fulfillment_test_received==='true'};
  if(s.livemode!==false||s.metadata?.kind!=='cj_cart'||s.status!=='complete'||s.payment_status!=='paid'||!s.payment_intent)return base;
  const id=typeof s.payment_intent==='string'?s.payment_intent:s.payment_intent.id;
@@ -36,7 +36,7 @@ async function inspect(stripe,s){
 }
 // Deterministic reference; one simulated supplier order per verified Stripe session.
 // Timeline is fictional and cannot trigger a supplier call or financial operation.
-function simulation(session,order){
+export function simulation(session,order){
  const started=Number(session.metadata?.simulation_started_at||0);
  if(!Number.isSafeInteger(started)||started<=0)return null;
  const ref='SIM-'+createHash('sha256').update(session.id).digest('hex').slice(0,16).toUpperCase();
@@ -45,7 +45,7 @@ function simulation(session,order){
  const stage=!safe?'on_hold':elapsed>=180?'delivered':elapsed>=90?'shipped':elapsed>=30?'processing':'submitted';
  return {reference:ref,stage,startedAt:started,tracking:elapsed>=90&&safe?'SIM-TRACK-'+ref.slice(4):null,simulatedFunding:true};
 }
-async function reconcile(stripe,s,webhook=false){
+export async function reconcile(stripe,s,webhook=false){
  if(s.livemode!==false||s.metadata?.kind!=='cj_cart'||s.status!=='complete'||s.payment_status!=='paid')return s;
  const metadata={};
  if(s.metadata?.sandbox_order_registered!=='true')metadata.sandbox_order_registered='true';
@@ -53,14 +53,14 @@ async function reconcile(stripe,s,webhook=false){
  if(Object.keys(metadata).length)return stripe.checkout.sessions.update(s.id,{metadata});
  return s;
 }
-async function startSimulation(stripe,s,o){
+export async function startSimulation(stripe,s,o){
  if(s.metadata?.simulation_started_at||!['awaiting_stripe_funds','funding_method_required'].includes(o.status))return s;
  // Stable timestamp and idempotency key across concurrent requests. Uses paid charge time.
  const pi=await stripe.paymentIntents.retrieve(typeof s.payment_intent==='string'?s.payment_intent:s.payment_intent.id);
  if(pi.status!=='succeeded'||pi.livemode!==false)return s;
  return stripe.checkout.sessions.update(s.id,{metadata:{simulation_started_at:String(pi.created)}},{idempotencyKey:'sc-sandbox-auto-v2-'+s.id});
 }
-async function notify(stripe,s,o){
+export async function notify(stripe,s,o){
  try{return await sendDueEmails(stripe,s,o,simulation(s,o));}catch(e){console.warn('Sandbox email reconciliation unavailable',{name:e.name});return s;}
 }
 async function orderDetails(stripe,s,o){
