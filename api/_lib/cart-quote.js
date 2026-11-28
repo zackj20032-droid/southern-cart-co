@@ -1,3 +1,4 @@
+import {businessSettings} from './business-settings.js';
 import {cj,parseVariants,freight,money} from './cj.js';
 export async function quoteCart(client,items,zip,country='US'){
  const reject=(message,status=400)=>{throw Object.assign(Error(message),{status})};
@@ -12,6 +13,7 @@ export async function quoteCart(client,items,zip,country='US'){
  ]);
  if(pe||!products||products.length!==ids.length||products.some(p=>!p.active||!Number.isFinite(Number(p.price))||Number(p.price)<=0))reject('A product is unavailable or has an invalid price',409);
  if(de||!details||details.length!==ids.length)reject('A product lacks verified CJ variant mapping',409);
+ const policy=process.env.VERCEL_ENV==='preview'&&process.env.STRIPE_CHECKOUT_TEST_ENABLED==='true'?await businessSettings(client):null;
  const verified=[];
  const variants=new Map();
  for(const i of items){
@@ -30,15 +32,17 @@ export async function quoteCart(client,items,zip,country='US'){
     if(stock<i.qty)reject('Not enough verified CJ warehouse stock for '+p.name,409);
     // Preview-only price. Never change the shared catalog or use destination-dependent item pricing.
     // Reference freight is for one unit to ZIP 40419, matching the original pricing strategy.
+    if(policy.auto_pricing){
     const {data:snapshot}=await client.from('sandbox_sync_catalog').select('checked_at,snapshot').eq('product_id',p.id).maybeSingle();
     const snap=snapshot?.snapshot;
-    if(snapshot&&Date.now()-Date.parse(snapshot.checked_at)<3600000&&snap?.vid===v.vid&&snap?.origin===d.origin&&snap?.referenceZip==='40419'&&snap?.status==='available'&&snap?.latestCost===v.cost&&Number.isFinite(snap.recommended)&&snap.recommended>0){
+    if(snapshot&&Date.now()-Date.parse(snapshot.checked_at)<3600000&&snap?.vid===v.vid&&snap?.origin===d.origin&&snap?.referenceZip==='40419'&&snap?.status==='available'&&snap?.latestCost===v.cost&&snap?.multiplier===policy.retail_multiplier&&Number.isFinite(snap.recommended)&&snap.recommended>0){
      unitPrice=money(snap.recommended);
     }else{
      const ref=await freight([{vid:v.vid,qty:1}],'40419',d.origin);
-     unitPrice=money(money(v.cost+ref[0].price)*2.5);
+     unitPrice=money(money(v.cost+ref[0].price)*policy.retail_multiplier);
     }
     if(!Number.isFinite(unitPrice)||unitPrice<=0)reject('Supplier pricing could not be verified',409);
+    }
    }
    verified.push({id:p.id,name:p.name,unitPrice,qty:i.qty,vid:v.vid,origin:d.origin,supplierUnitCost:v.cost});
  }
