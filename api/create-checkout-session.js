@@ -70,7 +70,7 @@ export default async function handler(req, res) {
     if(body.action!=='cart'&&body.action!=='sample')throw bad('Choose a checkout test');
     const isCart=body.action==='cart';
     const q=isCart?await quoteCart(client,body.items,body.zip,'US'):null;
-    const metadata=isCart?{owner:userId,kind:'cj_cart',cart_hash:signature(q),zip:q.zip,shipping_cents:String(Math.round(q.shipping*100)),...Object.fromEntries(q.items.map((i,n)=>['cart_'+n,i.id+':'+i.qty]))}:{owner:userId,kind:'sample'};
+    const metadata=isCart?{owner:userId,kind:'cj_cart',auto_email_v1:'true',cart_hash:signature(q),zip:q.zip,shipping_cents:String(Math.round(q.shipping*100)),...Object.fromEntries(q.items.map((i,n)=>['cart_'+n,i.id+':'+i.qty]))}:{owner:userId,kind:'sample'};
     const params={
       ui_mode:'form',mode:'payment',billing_address_collection:'required',
       phone_number_collection:{enabled:false},automatic_tax:{enabled:true},submit_type:'auto',
