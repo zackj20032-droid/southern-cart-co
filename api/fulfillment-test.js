@@ -1,6 +1,7 @@
 import Stripe from 'stripe';
 import {createHash} from 'node:crypto';
 import {requireAdminSession,fail} from './_lib/admin.js';
+import {emailState,sendDueEmails} from './_lib/order-notifications.js';
 
 // Sandbox only. Never creates CJ orders, payouts, charges or wallet transfers.
 export const config={api:{bodyParser:false}};
@@ -14,6 +15,7 @@ async function inspect(stripe,s){
  const pi=await stripe.paymentIntents.retrieve(id,{expand:['latest_charge.balance_transaction']});
  const c=pi.latest_charge;
  if(pi.livemode!==false||pi.status!=='succeeded'||!c||typeof c==='string'||!c.paid||!c.captured||pi.amount_received!==s.amount_total||pi.currency!=='usd')return {...base,status:'payment_review'};
+ base.paymentVerified=true;
  // Checkout sessions remain "paid" after a refund. Read refunds and charge instead.
  const refunds=await stripe.refunds.list({charge:c.id,limit:100});
  const succeeded=refunds.data.filter(r=>r.status==='succeeded').reduce((n,r)=>n+r.amount,0);
@@ -58,9 +60,12 @@ async function startSimulation(stripe,s,o){
  if(pi.status!=='succeeded'||pi.livemode!==false)return s;
  return stripe.checkout.sessions.update(s.id,{metadata:{simulation_started_at:String(pi.created)}},{idempotencyKey:'sc-sandbox-auto-v2-'+s.id});
 }
+async function notify(stripe,s,o){
+ try{return await sendDueEmails(stripe,s,o,simulation(s,o));}catch(e){console.warn('Sandbox email reconciliation unavailable',{name:e.name});return s;}
+}
 async function orderDetails(stripe,s,o){
  const lines=await stripe.checkout.sessions.listLineItems(s.id,{limit:100});
- return {...o,registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,o),items:lines.data.map(l=>({name:l.description,quantity:l.quantity,amount:l.amount_total})),confirmation:{subject:'Southern Cart Co. — TEST order '+s.id.slice(-10),body:o.status==='refunded'?'Your sandbox payment was fully refunded. No merchandise will ship.':o.status==='refund_pending'?'Your sandbox refund is pending. Simulated fulfillment is on hold.':'Your sandbox payment was recorded. This is a simulated order; no merchandise will ship.',sent:false}};
+ return {...o,registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,o),emails:emailState(s,o,simulation(s,o)),items:lines.data.map(l=>({name:l.description,quantity:l.quantity,amount:l.amount_total})),confirmation:{subject:'Southern Cart Co. — TEST order '+s.id.slice(-10),body:o.status==='refunded'?'Your sandbox payment was fully refunded. No merchandise will ship.':o.status==='refund_pending'?'Your sandbox refund is pending. Simulated fulfillment is on hold.':'Your sandbox payment was recorded. This is a simulated order; no merchandise will ship.',sent:false}};
 }
 async function raw(req){
  if(Buffer.isBuffer(req.body))return req.body;
@@ -85,14 +90,14 @@ export default async function handler(req,res){
    const status=await inspect(stripe,s);
    if(body.action==='cancel'||body.action==='refund'){
     if(body.confirm!==true)return res.status(400).json({error:'Confirm the sandbox cancellation or refund'});
-    await stripe.checkout.sessions.update(s.id,{metadata:{sandbox_cancel_requested:'true'}});
+    s=await stripe.checkout.sessions.update(s.id,{metadata:{sandbox_cancel_requested:'true'}});
     if(body.action==='refund'){
      const id=typeof s.payment_intent==='string'?s.payment_intent:s.payment_intent?.id;
      const pi=await stripe.paymentIntents.retrieve(id,{expand:['latest_charge']});
      const c=pi.latest_charge;
      if(pi.livemode!==false||pi.status!=='succeeded'||!c||typeof c==='string'||c.disputed)return res.status(409).json({error:'Payment cannot be safely refunded'});
      const existing=await stripe.refunds.list({charge:c.id,limit:100});
-     if(existing.data.some(r=>['pending','requires_action','succeeded'].includes(r.status)))return res.status(200).json({ok:true,mode:'sandbox',order:await orderDetails(stripe,s,await inspect(stripe,s))});
+     if(existing.data.some(r=>['pending','requires_action','succeeded'].includes(r.status))){const o=await inspect(stripe,s);s=await notify(stripe,s,o);return res.status(200).json({ok:true,mode:'sandbox',order:await orderDetails(stripe,s,o)});}
      if(c.amount_refunded>0)return res.status(409).json({error:'Payment already partially or fully refunded'});
      const refund=await stripe.refunds.create({payment_intent:pi.id,reason:'requested_by_customer'},{idempotencyKey:'sc-test-refund-'+s.id});
      const o=await inspect(stripe,s);
@@ -100,13 +105,16 @@ export default async function handler(req,res){
      if(refund.status==='succeeded'&&refund.amount===pi.amount_received){o.status='refunded';o.refundAmount=refund.amount;}
      else if(['pending','requires_action'].includes(refund.status)){o.status='refund_pending';o.refundPendingAmount=refund.amount;}
      else if(['failed','canceled'].includes(refund.status)){o.status='cancellation_hold';}
+     s=await notify(stripe,s,o);
      return res.status(200).json({ok:true,refundStatus:refund.status,mode:'sandbox',order:await orderDetails(stripe,s,o)});
     }
-    return res.status(200).json({ok:true,mode:'sandbox'});
+    const o=await inspect(stripe,s);s=await notify(stripe,s,o);
+    return res.status(200).json({ok:true,mode:'sandbox',order:await orderDetails(stripe,s,o)});
    }
    if(body.action==='simulate'&&!['awaiting_stripe_funds','funding_method_required'].includes(status.status))return res.status(409).json({error:'Order is on hold. Cannot simulate fulfillment.'});
-   await startSimulation(stripe,s,status);
-   return res.status(200).json({ok:true,mode:'simulation'});
+   s=await startSimulation(stripe,s,status);
+   s=await notify(stripe,s,status);
+   return res.status(200).json({ok:true,mode:'simulation',order:await orderDetails(stripe,s,status)});
   }catch(e){return fail(res,e)}
  }
  if(req.method==='POST'){
@@ -120,7 +128,7 @@ export default async function handler(req,res){
    let s=await stripe.checkout.sessions.retrieve(event.data.object.id);
    if(s.livemode===false&&s.metadata?.kind==='cj_cart'&&s.status==='complete'&&s.payment_status==='paid'){
     // Repeat delivery is harmless: a monotonic receipt marker, not a purchase.
-    s=await reconcile(stripe,s,true);await startSimulation(stripe,s,await inspect(stripe,s));
+    s=await reconcile(stripe,s,true);const o=await inspect(stripe,s);s=await startSimulation(stripe,s,o);await notify(stripe,s,o);
    }
    return res.status(200).json({received:true});
   }catch{console.error('Sandbox fulfillment webhook verification failed');return res.status(502).json({error:'Temporary verification failure'})}
