@@ -4,6 +4,7 @@ import {cj,parseVariants,freight,money} from './_lib/cj.js';
 import {inspect,reconcile,startSimulation,notify,simulation} from './fulfillment-test.js';
 import {businessSettings} from './_lib/business-settings.js';
 import {recoverAbandoned} from './_lib/cart-recovery.js';
+import {eligibleAddress} from './_lib/cj-progress.js';
 import {autoCjEligible,autoCjSandbox} from './_lib/cj-auto-sandbox.js';
 import {emailState} from './_lib/order-notifications.js';
 function allowed(req){
@@ -59,7 +60,7 @@ export default async function handler(req,res){
    }catch{errors++;}
   }
   let cjSandbox={state:'skipped'};
-  const eligible=candidates.filter(s=>autoCjEligible(s,policy));
+  const eligible=candidates.filter(s=>eligibleAddress(s));
   const candidate=eligible.length?eligible[Math.floor(Date.now()/300000)%eligible.length]:null;
   if(candidate){try{cjSandbox=await autoCjSandbox(stripe,candidate,policy,body.jobNonce)}catch{cjSandbox={state:'review_required'}}}
   const recovery=await recoverAbandoned(stripe,policy).catch(()=>({checked:0,sent:0,errors:1}));
