@@ -2,6 +2,7 @@ import Stripe from 'stripe';
 import {createHash} from 'node:crypto';
 import {requireAdminSession,fail} from './_lib/admin.js';
 import {emailState,sendDueEmails} from './_lib/order-notifications.js';
+import {businessSettings,simulationGate} from './_lib/business-settings.js';
 
 // Sandbox only. Never creates CJ orders, payouts, charges or wallet transfers.
 export const config={api:{bodyParser:false}};
@@ -28,6 +29,7 @@ export async function inspect(stripe,s){
  if(c.disputed)return {...base,...refundInfo,status:'dispute_hold'};
  if(s.metadata?.sandbox_cancel_requested==='true')return {...base,status:'cancellation_hold'};
  if(pi.review||c.outcome?.risk_level!=='normal')return {...base,status:'risk_review'};
+ if(s.metadata?.sandbox_manual_hold==='true')return {...base,status:'manual_hold'};
  const txn=c.balance_transaction;
  if(!txn||typeof txn==='string'||txn.currency!=='usd'||!Number.isInteger(txn.net)||txn.net<0)return {...base,status:'funds_unverified'};
  const result={...base,net:txn.net,availableOn:txn.available_on};
@@ -53,19 +55,22 @@ export async function reconcile(stripe,s,webhook=false){
  if(Object.keys(metadata).length)return stripe.checkout.sessions.update(s.id,{metadata});
  return s;
 }
-export async function startSimulation(stripe,s,o){
- if(s.metadata?.simulation_started_at||!['awaiting_stripe_funds','funding_method_required'].includes(o.status))return s;
+export async function startSimulation(stripe,s,o,settings=null,manual=false){
+ if(s.metadata?.simulation_started_at)return s;
+ const policy=settings||await businessSettings();
+ if(simulationGate(s,o,policy,manual))return s;
  // Stable timestamp and idempotency key across concurrent requests. Uses paid charge time.
  const pi=await stripe.paymentIntents.retrieve(typeof s.payment_intent==='string'?s.payment_intent:s.payment_intent.id);
  if(pi.status!=='succeeded'||pi.livemode!==false)return s;
  return stripe.checkout.sessions.update(s.id,{metadata:{simulation_started_at:String(pi.created)}},{idempotencyKey:'sc-sandbox-auto-v2-'+s.id});
 }
-export async function notify(stripe,s,o){
- try{return await sendDueEmails(stripe,s,o,simulation(s,o));}catch(e){console.warn('Sandbox email reconciliation unavailable',{name:e.name});return s;}
+export async function notify(stripe,s,o,settings=null){
+ try{const policy=settings||await businessSettings();if(!policy.auto_emails)return s;return await sendDueEmails(stripe,s,o,simulation(s,o));}catch(e){console.warn('Sandbox email reconciliation unavailable',{name:e.name});return s;}
 }
 async function orderDetails(stripe,s,o){
  const lines=await stripe.checkout.sessions.listLineItems(s.id,{limit:100});
- return {...o,registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,o),emails:emailState(s,o,simulation(s,o)),items:lines.data.map(l=>({name:l.description,quantity:l.quantity,amount:l.amount_total})),confirmation:{subject:'Southern Cart Co. — TEST order '+s.id.slice(-10),body:o.status==='refunded'?'Your sandbox payment was fully refunded. No merchandise will ship.':o.status==='refund_pending'?'Your sandbox refund is pending. Simulated fulfillment is on hold.':'Your sandbox payment was recorded. This is a simulated order; no merchandise will ship.',sent:false}};
+ const policy=await businessSettings().catch(()=>null);
+ return {...o,registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,o),emails:policy?.auto_emails?emailState(s,o,simulation(s,o)):{...emailState(s,o,simulation(s,o)),enabled:false,due:[]},simulationBlock:policy?simulationGate(s,o,policy):'Settings unavailable',items:lines.data.map(l=>({name:l.description,quantity:l.quantity,amount:l.amount_total})),confirmation:{subject:'Southern Cart Co. — TEST order '+s.id.slice(-10),body:o.status==='refunded'?'Your sandbox payment was fully refunded. No merchandise will ship.':o.status==='refund_pending'?'Your sandbox refund is pending. Simulated fulfillment is on hold.':'Your sandbox payment was recorded. This is a simulated order; no merchandise will ship.',sent:false}};
 }
 async function raw(req){
  if(Buffer.isBuffer(req.body))return req.body;
@@ -112,8 +117,10 @@ export default async function handler(req,res){
     return res.status(200).json({ok:true,mode:'sandbox',order:await orderDetails(stripe,s,o)});
    }
    if(body.action==='simulate'&&!['awaiting_stripe_funds','funding_method_required'].includes(status.status))return res.status(409).json({error:'Order is on hold. Cannot simulate fulfillment.'});
-   s=await startSimulation(stripe,s,status);
-   s=await notify(stripe,s,status);
+   const policy=await businessSettings();
+   if(body.action==='simulate'&&!s.metadata?.simulation_started_at){const blocked=simulationGate(s,status,policy,true);if(blocked)return res.status(409).json({error:blocked});}
+   s=await startSimulation(stripe,s,status,policy,body.action==='simulate');
+   s=await notify(stripe,s,status,policy);
    return res.status(200).json({ok:true,mode:'simulation',order:await orderDetails(stripe,s,status)});
   }catch(e){return fail(res,e)}
  }
