@@ -1,3 +1,4 @@
+import cjSandbox from './_lib/cj-sandbox-handler.js';
 import promotions from './_lib/promotions-handler.js';
 import customerOrders from './_lib/customer-orders-handler.js';
 import {requireAdminSession} from './_lib/admin.js';
@@ -6,6 +7,7 @@ const fields=['retail_multiplier','auto_pricing','inventory_monitor','auto_simul
 export default async function handler(req,res){
  res.setHeader('Cache-Control','no-store');
  if(process.env.VERCEL_ENV!=='preview'||process.env.STRIPE_CHECKOUT_TEST_ENABLED!=='true'||!/^(sk|rk)_test_/.test(process.env.STRIPE_SECRET_KEY||''))return res.status(503).json({error:'Sandbox controls disabled'});
+ if(req.query?.view==='cj-sandbox')return cjSandbox(req,res);
  if(req.query?.view==='promotions')return promotions(req,res);
  if(req.query?.view==='my-orders')return customerOrders(req,res);
  try{
