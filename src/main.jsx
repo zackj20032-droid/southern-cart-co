@@ -21,6 +21,20 @@ function App(){
  const [cjSelected,setCjSelected]=useState(null),[cjVariants,setCjVariants]=useState([]),[cjVid,setCjVid]=useState(''),[cjOrigin,setCjOrigin]=useState('CN'),[cjZip,setCjZip]=useState('40403'),[cjEstimate,setCjEstimate]=useState(null),[cjBusy,setCjBusy]=useState(false),[cjError,setCjError]=useState('');
  const [quoteZip,setQuoteZip]=useState(''),[quote,setQuote]=useState(null),[quoteBusy,setQuoteBusy]=useState(false),[quoteError,setQuoteError]=useState('');
  const [sort,setSort]=useState('default'),[taxPreview,setTaxPreview]=useState('Berea, Kentucky'),[year,setYear]=useState(new Date().getFullYear().toString());
+ // Lock the underlying storefront on iOS and desktop while the cart is open.
+ useEffect(()=>{
+   if(!drawer)return;
+   const body=document.body, root=document.documentElement;
+   const x=window.scrollX,y=window.scrollY;
+   const previous={position:body.style.position,top:body.style.top,left:body.style.left,width:body.style.width,overflow:body.style.overflow,rootOverflow:root.style.overflow};
+   Object.assign(body.style,{position:'fixed',top:`-${y}px`,left:`-${x}px`,width:'100%',overflow:'hidden'});
+   root.style.overflow='hidden';
+   return ()=>{
+     Object.assign(body.style,{position:previous.position,top:previous.top,left:previous.left,width:previous.width,overflow:previous.overflow});
+     root.style.overflow=previous.rootOverflow;
+     window.scrollTo(x,y);
+   };
+ },[drawer]);
  const t=s=>lang==='es'?(tr[s]||s):s;
  const admin=role==='admin';const staff=admin||role==='support';const user=session?.user;
  useEffect(()=>{localStorage.setItem('southern-cart-bag',JSON.stringify(cart));setQuote(null)},[cart]);
