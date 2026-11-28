@@ -55,8 +55,10 @@ function EmbeddedForm({ token }) {
 
 export default function StripeCheckoutTest({ token }) {
   const [open, setOpen] = useState(false);
+  const panel = useRef(null);
+  useEffect(() => { if (open) panel.current?.scrollIntoView({ block: "start", behavior: "auto" }); }, [open]);
   if (!token || import.meta.env.VITE_STRIPE_CHECKOUT_TEST_ENABLED !== 'true') return null;
-  return <section aria-label="Administrator Stripe sandbox">
+  return <section ref={panel} className={open ? "stripe-test-panel stripe-test-open" : "stripe-test-panel"} aria-label="Administrator Stripe sandbox">
     <p>Administrator test only: this uses a sandbox sample product, not your cart. No real payment or fulfillment.</p>
     <button type="button" className="btn secondary full" onClick={() => setOpen(v => !v)}>{open ? 'Close Stripe test' : 'Open Stripe test checkout'}</button>
     {open && <EmbeddedForm token={token} />}
