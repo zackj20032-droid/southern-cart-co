@@ -75,7 +75,7 @@ function EmbeddedForm({token,request}){
       setStatus('Submitting sandbox payment…');
       const confirmation=await actions.confirm({formConfirmEvent:event,redirect:'if_required'});
       if(!disposed&&confirmation?.type==='error')setError(confirmation.error?.message||'Payment confirmation failed');
-      else if(!disposed){setStatus('Sandbox payment submitted. Check the admin fulfillment dashboard for verified payment status.');}
+      else if(!disposed){setStatus('Sandbox payment submitted. Check the admin fulfillment dashboard for verified payment status.');if(isCart){try{await fetch('/api/fulfillment-test',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({action:'sync',sessionId}),signal:controller.signal});}catch{/* Payment registration also reconciles from the dashboard or signed webhook. */}}}
      }catch(e){if(!disposed){setError(e.message||'Payment confirmation failed');setStatus('Payment not confirmed. Review checkout.');}}
      finally{confirming=false;}
     });
