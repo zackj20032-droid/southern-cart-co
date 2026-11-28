@@ -46,7 +46,9 @@ export default function FinanceTest({token}){
  <Metric name="Orders missing supplier estimate" value={s.unknownFunding}/>
  <Metric name="Orders needing review" value={s.unresolved}/>
  <Metric name="Estimated tax reserve" value={cash(s.taxReserve)} help="Full refund assumed to reverse tax; partial refunds not allocated"/>
- <Metric name="Indicative funding shortfall" value={cash(s.fundingGap)} help="Uses available sandbox balance less tracked tax and pending refunds"/>
+ <Metric name={'Refund contingency ('+s.refundReservePct+'%)'} value={cash(s.contingency)} help="Configurable planning reserve, not money moved"/>
+ <Metric name="Indicative spendable sandbox balance" value={cash(s.spendable)} help="After tracked tax and refund reserves"/>
+ <Metric name="Indicative funding shortfall" value={cash(s.fundingGap)} help="Uses available sandbox balance less tracked tax, pending refunds and contingency"/>
  </div>
  <p className="notice">{s.unknownFunding||s.unresolved||data.truncated?'Funding total is incomplete. Resolve missing estimates, held payments and incomplete history before relying on it. ':'Funding calculation is a planning estimate only. '}No real supplier expenses have been incurred. Simulated delivery does not mean an order was actually purchased from CJ. Actual funding requires a verified payout or supplier payment method.</p>
  <h4>Per-order ledger</h4>{!data.rows.length&&<p>No paid sandbox cart orders found.</p>}
