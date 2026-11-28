@@ -40,7 +40,7 @@ export async function quoteCart(client,items,zip,country='US'){
     }
     if(!Number.isFinite(unitPrice)||unitPrice<=0)reject('Supplier pricing could not be verified',409);
    }
-   verified.push({id:p.id,name:p.name,unitPrice,qty:i.qty,vid:v.vid,origin:d.origin});
+   verified.push({id:p.id,name:p.name,unitPrice,qty:i.qty,vid:v.vid,origin:d.origin,supplierUnitCost:v.cost});
  }
  const shippingGroups=await Promise.all([...new Set(verified.map(v=>v.origin))].map(async origin=>{
    const methods=await freight(verified.filter(v=>v.origin===origin).map(v=>({vid:v.vid,qty:v.qty})),String(zip),origin);
@@ -50,5 +50,6 @@ export async function quoteCart(client,items,zip,country='US'){
  const shipping=money(shippingGroups.reduce((s,g)=>s+g.selected.price,0));
  const subtotal=money(verified.reduce((s,v)=>s+v.unitPrice*v.qty,0));
  if(!Number.isFinite(shipping)||shipping<=0||!Number.isFinite(subtotal)||subtotal<=0)reject('Invalid quote',409);
- return {items:verified.map(({id,name,unitPrice,qty})=>({id,name,unitPrice,qty})),subtotal,shipping,estimatedBeforeTax:money(subtotal+shipping),shippingGroups,quotedAt:new Date().toISOString(),zip:String(zip),country,readyForPayment:false,taxStatus:'not_configured'};
+ const supplierProductCents=verified.reduce((n,v)=>n+Math.round(v.supplierUnitCost*100)*v.qty,0);
+ return {supplierProductCents,supplierFreightCents:Math.round(shipping*100),items:verified.map(({id,name,unitPrice,qty})=>({id,name,unitPrice,qty})),subtotal,shipping,estimatedBeforeTax:money(subtotal+shipping),shippingGroups,quotedAt:new Date().toISOString(),zip:String(zip),country,readyForPayment:false,taxStatus:'not_configured'};
 }
