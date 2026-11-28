@@ -86,13 +86,29 @@ export default async function handler(req,res){
  const stripe=testStripe();
  if(req.method==='POST'&&req.headers.authorization){
   try{
-   const {user}=await requireAdminSession(req);
+   const {user,client}=await requireAdminSession(req);
    const body=req.body&&typeof req.body==='object'&&!Buffer.isBuffer(req.body)?req.body:JSON.parse((await raw(req)).toString('utf8'));
-   if(!['simulate','sync','cancel','refund'].includes(body.action)||typeof body.sessionId!=='string'||!/^cs_test_[A-Za-z0-9]+$/.test(body.sessionId))return res.status(400).json({error:'Invalid sandbox order action'});
+   if(!['simulate','sync','cancel','refund','hold','release','retry'].includes(body.action)||typeof body.sessionId!=='string'||!/^cs_test_[A-Za-z0-9]+$/.test(body.sessionId))return res.status(400).json({error:'Invalid sandbox order action'});
    let s=await stripe.checkout.sessions.retrieve(body.sessionId);
    if(s.livemode!==false||s.metadata?.kind!=='cj_cart'||s.metadata?.owner!==user.id||s.status!=='complete'||s.payment_status!=='paid')return res.status(403).json({error:'Test order access denied'});
    s=await reconcile(stripe,s);
-   const status=await inspect(stripe,s);
+   let status=await inspect(stripe,s);
+   if(['hold','release','retry'].includes(body.action)){
+    const reason=typeof body.reason==='string'?body.reason.trim().slice(0,240):'';
+    if(body.confirm!==true||reason.length<3)return res.status(400).json({error:'Confirm and provide a reason (at least 3 characters)'});
+    if(body.action==='hold'&&!['awaiting_stripe_funds','funding_method_required'].includes(status.status))return res.status(409).json({error:'Order is not eligible for a manual hold'});
+    if(body.action==='release'&&status.status!=='manual_hold')return res.status(409).json({error:'Only a manual hold can be released; payment and cancellation holds cannot be overridden'});
+    if(body.action==='retry'&&!['awaiting_stripe_funds','funding_method_required','refunded','cancellation_hold'].includes(status.status))return res.status(409).json({error:'Resolve the hold before retrying'});
+    const prefix='order_'+body.action;
+    const log=async phase=>{const {error}=await client.from('sandbox_control_audit').insert({actor:user.id,action:prefix+'_'+phase,order_ref:s.id.slice(-10),detail:{reason,status:status.status}});if(error)throw Object.assign(Error('Control audit unavailable'),{status:503});};
+    await log('requested');
+    if(body.action!=='retry')s=await stripe.checkout.sessions.update(s.id,{metadata:{sandbox_manual_hold:body.action==='hold'?'true':'false',sandbox_hold_reason:reason}});
+    status=await inspect(stripe,s);
+    const policy=await businessSettings();
+    if(body.action!=='hold'){s=await startSimulation(stripe,s,status,policy);s=await notify(stripe,s,status,policy);}
+    await log('applied');
+    return res.status(200).json({ok:true,mode:'sandbox',order:await orderDetails(stripe,s,status)});
+   }
    if(body.action==='cancel'||body.action==='refund'){
     if(body.confirm!==true)return res.status(400).json({error:'Confirm the sandbox cancellation or refund'});
     s=await stripe.checkout.sessions.update(s.id,{metadata:{sandbox_cancel_requested:'true'}});
