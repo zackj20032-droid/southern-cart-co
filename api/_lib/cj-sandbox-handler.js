@@ -4,7 +4,7 @@ import {requireAdminSession} from './admin.js';
 import {inspect} from '../fulfillment-test.js';
 import {checkSupplier} from './supplier-guard.js';
 import {buildDeliveryPayloads,readDelivery} from './delivery-payload.js';
-import {cj,createCjSandboxOrder} from './cj.js';
+import {cj,createCjSandboxOrder,simulateCjSandboxStep} from './cj.js';
 const hash=s=>createHash('sha256').update(s).digest('hex');
 const safeId=x=>typeof x==='string'&&/^[A-Za-z0-9_-]{1,200}$/.test(x);
 import {fixedRecipient,eligibleAddress,snapshot,saveSnapshot,cjProgress} from './cj-progress.js';
@@ -14,8 +14,8 @@ export default async function handler(req,res){
  try{
   if(req.method!=='POST')return res.status(405).json({error:'POST required'});
   const {client,user}=await requireAdminSession(req);
-  const {sessionId,action,confirm}=req.body||{};
-  if(!['status','submit','reconcile'].includes(action)||typeof sessionId!=='string'||!/^cs_test_[A-Za-z0-9]+$/.test(sessionId))return res.status(400).json({error:'Invalid sandbox request'});
+  const {sessionId,action,confirm,step,reference}=req.body||{};
+  if(!['status','submit','reconcile','simulate_step'].includes(action)||typeof sessionId!=='string'||!/^cs_test_[A-Za-z0-9]+$/.test(sessionId))return res.status(400).json({error:'Invalid sandbox request'});
   const stripe=new Stripe(process.env.STRIPE_SECRET_KEY,{apiVersion:'2026-03-25.dahlia'});
   const s=await stripe.checkout.sessions.retrieve(sessionId);
   if(s.livemode!==false||s.metadata?.owner!==user.id||s.metadata?.kind!=='cj_cart'||s.status!=='complete'||s.payment_status!=='paid')return res.status(403).json({error:'Sandbox order access denied'});
@@ -35,6 +35,14 @@ export default async function handler(req,res){
   const testRecipient=eligibleAddress(s);
   if(action==='status')return res.json({testRecipient,rows:(await list()).map(publicRow),progress:cjProgress(await stripe.checkout.sessions.retrieve(s.id)),realOrdersEnabled:false});
   if(action==='reconcile'){for(const row of await list())await reconcile(row);return res.json({testRecipient,rows:(await list()).map(publicRow),progress:cjProgress(await stripe.checkout.sessions.retrieve(s.id)),realOrdersEnabled:false})}
+  if(action==='simulate_step'){
+   if(confirm!==true||!testRecipient||!['pay','processing','tracking','shipped','delivered'].includes(step))return res.status(400).json({error:'Confirmed designated sandbox test required'});
+   const o=await inspect(stripe,s);if(o.status!=='funding_method_required'||!o.paymentVerified)return res.status(409).json({error:'Sandbox order is on payment or fulfillment hold'});
+   const row=(await list()).find(r=>r.reference===reference&&safeId(r.cj_order_id));if(!row)return res.status(404).json({error:'CJ sandbox order not found'});
+   const d=await cj('/shopping/order/getOrderDetail',{orderId:row.cj_order_id});if(!snapshot(s,d,row))return res.status(409).json({error:'CJ sandbox identity could not be verified'});
+   await simulateCjSandboxStep(row.cj_order_id,step);await reconcile(row);
+   return res.json({testRecipient,rows:(await list()).map(publicRow),progress:cjProgress(await stripe.checkout.sessions.retrieve(s.id)),realOrdersEnabled:false});
+  }
   if(confirm!==true||!testRecipient)return res.status(400).json({error:'Use the designated fictional recipient and public test address in a new Stripe sandbox checkout, then confirm sandbox submission.'});
   const o=await inspect(stripe,s);
   if(o.status!=='funding_method_required'||!o.paymentVerified)return res.status(409).json({error:'Order must have verified available sandbox funds and no refund, dispute or hold.'});
