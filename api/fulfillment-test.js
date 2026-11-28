@@ -14,9 +14,16 @@ async function inspect(stripe,s){
  const pi=await stripe.paymentIntents.retrieve(id,{expand:['latest_charge.balance_transaction']});
  const c=pi.latest_charge;
  if(pi.livemode!==false||pi.status!=='succeeded'||!c||typeof c==='string'||!c.paid||!c.captured||pi.amount_received!==s.amount_total||pi.currency!=='usd')return {...base,status:'payment_review'};
- if(c.refunded||c.amount_refunded>0||c.disputed)return {...base,status:'refund_or_dispute_hold'};
- const refunds=await stripe.refunds.list({charge:c.id,limit:1});
- if(refunds.data.length)return {...base,status:'refund_or_dispute_hold'};
+ // Checkout sessions remain "paid" after a refund. Read refunds and charge instead.
+ const refunds=await stripe.refunds.list({charge:c.id,limit:100});
+ const succeeded=refunds.data.filter(r=>r.status==='succeeded').reduce((n,r)=>n+r.amount,0);
+ const pending=refunds.data.filter(r=>['pending','requires_action'].includes(r.status)).reduce((n,r)=>n+r.amount,0);
+ const refundedAmount=Math.max(succeeded,Number(c.amount_refunded)||0);
+ const refundInfo={refundAmount:succeeded,refundPendingAmount:pending,chargeRefundedAmount:refundedAmount};
+ if(succeeded>=pi.amount_received||(!pending&&c.refunded&&refundedAmount>=pi.amount_received))return {...base,...refundInfo,refundAmount:Math.max(succeeded,refundedAmount),status:'refunded'};
+ if(pending>0)return {...base,...refundInfo,status:'refund_pending'};
+ if(succeeded>0||refundedAmount>0)return {...base,...refundInfo,refundAmount:refundedAmount,status:'partially_refunded'};
+ if(c.disputed)return {...base,...refundInfo,status:'dispute_hold'};
  if(s.metadata?.sandbox_cancel_requested==='true')return {...base,status:'cancellation_hold'};
  if(pi.review||c.outcome?.risk_level!=='normal')return {...base,status:'risk_review'};
  const txn=c.balance_transaction;
@@ -53,7 +60,7 @@ async function startSimulation(stripe,s,o){
 }
 async function orderDetails(stripe,s,o){
  const lines=await stripe.checkout.sessions.listLineItems(s.id,{limit:100});
- return {...o,registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,o),items:lines.data.map(l=>({name:l.description,quantity:l.quantity,amount:l.amount_total})),confirmation:{subject:'Southern Cart Co. — TEST order '+s.id.slice(-10),body:'Your sandbox payment was recorded. This is a simulated order; no merchandise will ship.',sent:false}};
+ return {...o,registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,o),items:lines.data.map(l=>({name:l.description,quantity:l.quantity,amount:l.amount_total})),confirmation:{subject:'Southern Cart Co. — TEST order '+s.id.slice(-10),body:o.status==='refunded'?'Your sandbox payment was fully refunded. No merchandise will ship.':o.status==='refund_pending'?'Your sandbox refund is pending. Simulated fulfillment is on hold.':'Your sandbox payment was recorded. This is a simulated order; no merchandise will ship.',sent:false}};
 }
 async function raw(req){
  if(Buffer.isBuffer(req.body))return req.body;
@@ -85,10 +92,15 @@ export default async function handler(req,res){
      const c=pi.latest_charge;
      if(pi.livemode!==false||pi.status!=='succeeded'||!c||typeof c==='string'||c.disputed)return res.status(409).json({error:'Payment cannot be safely refunded'});
      const existing=await stripe.refunds.list({charge:c.id,limit:100});
-     if(existing.data.some(r=>['pending','requires_action','succeeded'].includes(r.status)))return res.status(409).json({error:'A refund already exists; review in Stripe.'});
+     if(existing.data.some(r=>['pending','requires_action','succeeded'].includes(r.status)))return res.status(200).json({ok:true,mode:'sandbox',order:await orderDetails(stripe,s,await inspect(stripe,s))});
      if(c.amount_refunded>0)return res.status(409).json({error:'Payment already partially or fully refunded'});
      const refund=await stripe.refunds.create({payment_intent:pi.id,reason:'requested_by_customer'},{idempotencyKey:'sc-test-refund-'+s.id});
-     return res.status(200).json({ok:true,refundStatus:refund.status,mode:'sandbox'});
+     const o=await inspect(stripe,s);
+     // Stripe's refund-create response is authoritative even if the charge read is briefly stale.
+     if(refund.status==='succeeded'&&refund.amount===pi.amount_received){o.status='refunded';o.refundAmount=refund.amount;}
+     else if(['pending','requires_action'].includes(refund.status)){o.status='refund_pending';o.refundPendingAmount=refund.amount;}
+     else if(['failed','canceled'].includes(refund.status)){o.status='cancellation_hold';}
+     return res.status(200).json({ok:true,refundStatus:refund.status,mode:'sandbox',order:await orderDetails(stripe,s,o)});
     }
     return res.status(200).json({ok:true,mode:'sandbox'});
    }
