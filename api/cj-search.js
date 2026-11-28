@@ -1,10 +1,10 @@
-import {requireUser,fail} from './_lib/admin.js';
+import {requireAdminSession,fail} from './_lib/admin.js';
 import {cj} from './_lib/cj.js';
 export default async function handler(req,res){
  if(req.method!=='GET')return res.status(405).json({error:'GET required'});
  res.setHeader('Cache-Control','no-store');
  try{
-  await requireUser(req,true);
+  await requireAdminSession(req);
   const keyword=String(req.query.keyword||'').trim().slice(0,75);
   if(keyword.length<2)return res.status(400).json({error:'Enter 2 or more characters'});
   const data=await cj('/product/listV2',{page:'1',size:'15',keyWord:keyword});
