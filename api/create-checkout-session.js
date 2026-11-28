@@ -84,7 +84,7 @@ export default async function handler(req, res) {
       customer_creation:'always',return_url:origin+'/?stripe_test_return=1',
       metadata,
       line_items:isCart?q.items.map(i=>({quantity:i.qty,price_data:{currency:'usd',unit_amount:Math.round(i.unitPrice*100),tax_behavior:'exclusive',product_data:{name:i.name}}})):[{price,quantity:1}],
-      ...(isCart?{expires_at:Math.floor(Date.now()/1000)+1800,payment_method_types:['card'],shipping_options:[shippingOption(q.shipping)]}:{})
+      ...(isCart?{expires_at:Math.floor(Date.now()/1000)+2100,payment_method_types:['card'],shipping_options:[shippingOption(q.shipping)]}:{})
     };
     const session=await stripe.checkout.sessions.create(params);
     if(!session.client_secret||session.livemode!==false)throw bad('Sandbox session unavailable',502);
