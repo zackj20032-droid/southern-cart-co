@@ -7,13 +7,9 @@ import {buildDeliveryPayloads,readDelivery} from './delivery-payload.js';
 import {cj,createCjSandboxOrder} from './cj.js';
 const hash=s=>createHash('sha256').update(s).digest('hex');
 const safeId=x=>typeof x==='string'&&/^[A-Za-z0-9_-]{1,200}$/.test(x);
-export const fixedRecipient={shippingCustomerName:'Southern Cart Test',shippingPhone:'2125550100',shippingAddress:'350 5th Avenue',shippingAddress2:'',shippingCity:'New York',shippingProvince:'NY',shippingZip:'10118',shippingCountry:'United States',shippingCountryCode:'US'};
-export const eligibleAddress=s=>{
- const d=readDelivery(s);if(!d.ok)return false;
- const a=d.address;
- return a.shippingCustomerName.toLowerCase()==='southern cart test'&&a.shippingPhone.replace(/^\+?1(?=\d{10}$)/,'')==='2125550100'&&a.shippingZip==='10118'&&a.shippingCity.toLowerCase()==='new york'&&['ny','new york'].includes(a.shippingProvince.toLowerCase())&&/^350 (5th|fifth) (ave\.?|avenue)$/i.test(a.shippingAddress)&&!a.shippingAddress2;
-};
-const publicRow=r=>({reference:r.reference,origin:r.origin,state:r.state,cjOrderId:r.cj_order_id,status:r.cj_status,updatedAt:r.updated_at});
+import {fixedRecipient,eligibleAddress,snapshot,saveSnapshot,cjProgress} from './cj-progress.js';
+export {fixedRecipient,eligibleAddress};
+const publicRow=r=>({reference:r.reference,origin:r.origin,state:r.state,cjOrderId:r.cj_order_id,status:r.cj_status,updatedAt:r.updated_at,source:r.submission_source});
 export default async function handler(req,res){
  try{
   if(req.method!=='POST')return res.status(405).json({error:'POST required'});
@@ -24,19 +20,21 @@ export default async function handler(req,res){
   const s=await stripe.checkout.sessions.retrieve(sessionId);
   if(s.livemode!==false||s.metadata?.owner!==user.id||s.metadata?.kind!=='cj_cart'||s.status!=='complete'||s.payment_status!=='paid')return res.status(403).json({error:'Sandbox order access denied'});
   const sessionHash=hash(s.id);
-  const list=async()=>{const {data,error}=await client.from('sandbox_cj_order_attempts').select('reference,origin,state,cj_order_id,cj_status,updated_at').eq('session_hash',sessionHash).order('origin');if(error)throw Error('Attempt ledger unavailable');return data||[]};
+  const list=async()=>{const {data,error}=await client.from('sandbox_cj_order_attempts').select('reference,origin,state,cj_order_id,cj_status,updated_at,submission_source').eq('session_hash',sessionHash).order('origin');if(error)throw Error('Attempt ledger unavailable');return data||[]};
   const record=async(reference,patch)=>{const {error,data}=await client.from('sandbox_cj_order_attempts').update({...patch,updated_at:new Date().toISOString()}).eq('reference',reference).select('reference').single();if(error||!data)throw Error('Attempt result could not be saved; reconcile by reference')};
   const reconcile=async(row)=>{
    try{
     const d=await cj('/shopping/order/getOrderDetail',{orderId:row.cj_order_id||row.reference});
     if(!d||!(d.isSandbox===1||d.isSandbox==='1'||d.isSandbox===true)||d.orderNum!==row.reference||!safeId(d.orderId))return;
-    const status=typeof d.orderStatus==='string'&&/^[A-Z_]{1,50}$/.test(d.orderStatus)?d.orderStatus:'UNKNOWN';
+    const verified=snapshot(s,d,row);if(!verified)return;
+    const status=verified.status;
     await record(row.reference,{state:'verified',cj_order_id:d.orderId,cj_status:status});
+    await saveSnapshot(stripe,s,row.origin,verified);
    }catch{/* Preserve the existing claim. Never resubmit an ambiguous order. */}
   };
   const testRecipient=eligibleAddress(s);
-  if(action==='status')return res.json({testRecipient,rows:(await list()).map(publicRow),realOrdersEnabled:false});
-  if(action==='reconcile'){for(const row of await list())await reconcile(row);return res.json({testRecipient,rows:(await list()).map(publicRow),realOrdersEnabled:false})}
+  if(action==='status')return res.json({testRecipient,rows:(await list()).map(publicRow),progress:cjProgress(await stripe.checkout.sessions.retrieve(s.id)),realOrdersEnabled:false});
+  if(action==='reconcile'){for(const row of await list())await reconcile(row);return res.json({testRecipient,rows:(await list()).map(publicRow),progress:cjProgress(await stripe.checkout.sessions.retrieve(s.id)),realOrdersEnabled:false})}
   if(confirm!==true||!testRecipient)return res.status(400).json({error:'Use the designated fictional recipient and public test address in a new Stripe sandbox checkout, then confirm sandbox submission.'});
   const o=await inspect(stripe,s);
   if(o.status!=='funding_method_required'||!o.paymentVerified)return res.status(409).json({error:'Order must have verified available sandbox funds and no refund, dispute or hold.'});
@@ -52,9 +50,9 @@ export default async function handler(req,res){
     const d=await createCjSandboxOrder(payload);
     if(!safeId(d?.orderId)){await record(order.orderNumber,{state:'review'});continue}
     await record(order.orderNumber,{state:'created',cj_order_id:d.orderId});
-    await reconcile({reference:order.orderNumber,cj_order_id:d.orderId});
+    await reconcile({reference:order.orderNumber,origin:order.fromCountryCode,cj_order_id:d.orderId});
    }catch{await record(order.orderNumber,{state:'review'}).catch(()=>{});}
   }
-  return res.json({testRecipient,rows:(await list()).map(publicRow),realOrdersEnabled:false});
+  return res.json({testRecipient,rows:(await list()).map(publicRow),progress:cjProgress(await stripe.checkout.sessions.retrieve(s.id)),realOrdersEnabled:false});
  }catch(e){return res.status(e.status===401?401:e.status===403?403:502).json({error:e.status===401?'Sign in again':e.status===403?'Administrator access required':'CJ sandbox reconciliation unavailable. Check existing attempt before retrying.'});}
 }
