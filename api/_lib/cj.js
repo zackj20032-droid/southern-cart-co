@@ -61,3 +61,16 @@ export async function createCjSandboxOrder(payload){
  const access=await token();
  return jsonFetch(BASE+'/shopping/order/createOrderV2',{method:'POST',headers:{'CJ-Access-Token':access,'Content-Type':'application/json'},body:JSON.stringify(payload)});
 }
+
+// Sandbox-only mutation endpoints. Never call real CJ payment or fulfillment APIs.
+export async function simulateCjSandboxStep(orderId,step){
+ if(process.env.VERCEL_ENV!=='preview'||process.env.STRIPE_CHECKOUT_TEST_ENABLED!=='true'||!/^(sk|rk)_test_/.test(process.env.STRIPE_SECRET_KEY||'')||typeof orderId!=='string'||!/^[A-Za-z0-9_-]{1,200}$/.test(orderId))throw Error('Sandbox test safety check failed');
+ const targets={processing:400,shipped:500,delivered:600};
+ let path,body;
+ if(step==='pay'){path='/shopping/sandbox/simulatePay';body={orderId};}
+ else if(step==='tracking'){path='/shopping/sandbox/updateTrackNumber';body={orderId,trackNumber:'SC-TEST-'+orderId.slice(-24)};}
+ else if(Object.hasOwn(targets,step)){path='/shopping/sandbox/updateStatus';body={orderId,targetStatus:targets[step]};}
+ else throw Error('Unknown sandbox action');
+ const access=await token();
+ return jsonFetch(BASE+path,{method:'POST',headers:{'CJ-Access-Token':access,'Content-Type':'application/json'},body:JSON.stringify(body)});
+}
