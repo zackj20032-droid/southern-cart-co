@@ -7,7 +7,8 @@ const eligible=s=>process.env.VERCEL_ENV==='preview'&&process.env.STRIPE_CHECKOU
 const configured=()=>Boolean(process.env.RESEND_API_KEY&&/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(process.env.RESEND_TEST_TO||''));
 const cash=n=>new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(n/100);
 const escape=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const key=t=>'resend_auto_'+t;
+const supplierStage=(s,t)=>Boolean(cjProgress(s)&&['processing','shipped','delivered'].includes(t));
+const key=(s,t)=>(supplierStage(s,t)?'resend_cj_':'resend_auto_')+t;
 const good=['awaiting_stripe_funds','funding_method_required'];
 function due(s,o,sim){
  if(!eligible(s)||!o.paymentVerified)return [];
@@ -19,13 +20,13 @@ function due(s,o,sim){
  else if(good.includes(o.status)){
   t.push('order','payment');
   if(['processing','shipped','delivered'].includes(sim?.stage))t.push('processing');
-  if(['shipped','delivered'].includes(sim?.stage))t.push('shipped');
+  if(['shipped','delivered'].includes(sim?.stage)&&(!cj||cj.groups.every(g=>g.tracking)))t.push('shipped');
   if(sim?.stage==='delivered')t.push('delivered');
  }
- return t.filter(x=>!s.metadata?.[key(x)]);
+ return t.filter(x=>!s.metadata?.[key(s,x)]);
 }
 export function emailState(s,o,sim){
- return {enabled:eligible(s),configured:configured(),due:due(s,o,sim),accepted:notificationTypes.filter(t=>s.metadata?.[key(t)])};
+ return {enabled:eligible(s),configured:configured(),due:due(s,o,sim),accepted:notificationTypes.filter(t=>s.metadata?.[key(s,t)])};
 }
 export async function sendDueEmails(stripe,s,o,sim){
  if(!configured())return s;
@@ -52,9 +53,9 @@ export async function sendDueEmails(stripe,s,o,sim){
    const title='[TEST] Southern Cart Co. — '+label;
    const text='Southern Cart Co.\nAUTOMATED SANDBOX NOTICE — NO REAL PURCHASE OR SHIPMENT\n\n'+message+'\nTest order: '+order+'\nOriginal test total: '+cash(s.amount_total);
    const html='<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;color:#203528;padding:24px;border:1px solid #d9e1da"><h2>Southern Cart Co.</h2><p style="color:#9a5700;font-weight:bold">AUTOMATED SANDBOX NOTICE — NO REAL PURCHASE OR SHIPMENT</p><h3>'+escape(label)+'</h3><p>'+escape(message)+'</p><p>Test order: '+escape(order)+'</p><p>Original test total: '+escape(cash(s.amount_total))+'</p></div>';
-   const {data,error}=await resend.emails.send({from:'Southern Cart Co. <onboarding@resend.dev>',to:[process.env.RESEND_TEST_TO],subject:title,text,html},{idempotencyKey:'sc-auto-email-v1-'+type+'-'+createHash('sha256').update(s.id).digest('hex')});
+   const {data,error}=await resend.emails.send({from:'Southern Cart Co. <onboarding@resend.dev>',to:[process.env.RESEND_TEST_TO],subject:title,text,html},{idempotencyKey:'sc-auto-email-v1-'+(supplierStage(s,type)?'cj-':'')+type+'-'+createHash('sha256').update(s.id).digest('hex')});
    if(error||!data?.id){console.warn('Automatic sandbox email not accepted',{type,name:error?.name});break;}
-   s=await stripe.checkout.sessions.update(s.id,{metadata:{[key(type)]:data.id}});
+   s=await stripe.checkout.sessions.update(s.id,{metadata:{[key(s,type)]:data.id}});
    console.info('Automatic sandbox email accepted',{type,emailId:data.id});
   }catch(e){console.warn('Automatic sandbox email needs reconciliation',{type,name:e.name});break;}
  }
