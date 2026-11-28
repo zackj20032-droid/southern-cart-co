@@ -65,10 +65,9 @@ function EmbeddedForm({token,request}){
       if(isCart){
        const address=observedDetails;
        if(!address||!observedAddress)throw Error('Complete your shipping address first.');
-       if(quotedAddress!==observedAddress||Date.now()-verifiedAt>=15000){
-        await refresh(address,true);
-        setError('Delivery verified. Review your total, then tap Pay again.');
-        return;
+       if(quotedAddress!==observedAddress||Date.now()-verifiedAt>=60000){
+        const update=await refresh(address,true);
+        if(update.changed){setStatus('Delivery quote updated. Review the total, then tap Pay again.');setError('Shipping details changed. Tap Pay again to approve the updated total.');return;}
        }
       }
       showTotal(actions.getSession());
@@ -86,7 +85,7 @@ function EmbeddedForm({token,request}){
   mount();
   return()=>{disposed=true;controller.abort();try{if(form?.destroy)form.destroy();else form?.unmount?.();}catch{}};
  },[token,request,isCart]);
- return <><p role="status">{status}</p>{stripeTotal&&<p><strong>Stripe total: {stripeTotal}</strong></p>}{quote&&<div className="quote-receipt">{quote.promotion&&<div><span>{quote.promotion.code} ({quote.promotion.percent}% off merchandise)</span><b>−{cash(quote.discount)}</b></div>}<div><span>Merchandise</span><b>{cash(quote.subtotal)}</b></div><div><span>Delivery to {quote.zip}</span><b>{cash(quote.shipping)}</b></div><div><strong>Before sales tax</strong><strong>{cash(quote.subtotal+quote.shipping)}</strong></div></div>}{error&&<p className="error" role="alert">{error}</p>}<div id="checkout-form" ref={target}/></>;
+ return <><p role="status">{status}</p>{stripeTotal&&<p><strong>Stripe total: {stripeTotal}</strong></p>}{quote&&<div className="quote-receipt">{quote.promotion&&<div><span>{quote.promotion.code} ({quote.promotion.percent}% off merchandise)</span><b>−{cash(quote.discount)}</b></div>}<div><span>Merchandise</span><b>{cash(quote.subtotal)}</b></div><div><span>Delivery to {quote.zip}</span><b>{cash(quote.shipping)}</b></div><div><strong>Before sales tax</strong><strong>{cash(quote.subtotal+quote.shipping)}</strong></div></div>}{error&&<p className="error" role="alert">{error}</p>}<div id="checkout-form" ref={target}/><p role="status" aria-live="polite">{status}</p>{error&&<p className="error" role="alert">{error}</p>}</>;
 }
 export default function StripeCheckoutTest({token,items=[],zip=''}) {
  const [request,setRequest]=useState(null),[promoCode,setPromoCode]=useState(''),[recoveryOptIn,setRecoveryOptIn]=useState(false),panel=useRef(null);
