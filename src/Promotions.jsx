@@ -3,7 +3,7 @@ export default function Promotions({token}){
  const [rows,setRows]=useState([]),[code,setCode]=useState(''),[percent,setPercent]=useState(10),[expiry,setExpiry]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false);
  async function call(body){
   setBusy(true);setError('');
-  try{const r=await fetch('/api/promotions-test',{method:body?'POST':'GET',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},...(body?{body:JSON.stringify({...body,confirm:true})}:{})});const j=await r.json();if(!r.ok)throw Error(j.error);setRows(j.promotions||[]);}
+  try{const r=await fetch('/api/business-controls?view=promotions',{method:body?'POST':'GET',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},...(body?{body:JSON.stringify({...body,confirm:true})}:{})});const j=await r.json();if(!r.ok)throw Error(j.error);setRows(j.promotions||[]);}
   catch(e){setError(e.message)}finally{setBusy(false)}
  }
  useEffect(()=>{if(token)call()},[token]);
