@@ -73,10 +73,10 @@ export default async function handler(req, res) {
     if(body.action!=='cart'&&body.action!=='sample')throw bad('Choose a checkout test');
     const isCart=body.action==='cart';
     const q=isCart?await quoteCart(client,body.items,body.zip,'US',body.promoCode||''):null;
-    const metadata=isCart?{owner:userId,kind:'cj_cart',auto_email_v1:'true',supplier_guard_v1:'true',supplier_hash:supplierSignature(q),promo_code:q.promotion?.code||'',discount_cents:String(Math.round(q.discount*100)),recovery_opt_in:body.recoveryOptIn===true?'true':'false',cost_version:'1',cj_product_cents:String(q.supplierProductCents),cj_freight_cents:String(q.supplierFreightCents),cj_quote_at:q.quotedAt,cart_hash:signature(q),zip:q.zip,shipping_cents:String(Math.round(q.shipping*100)),...Object.fromEntries(q.supplierLines.map((i,n)=>['cart_'+n,[i.id,i.qty,i.pid,i.vid,i.origin].join(':')]))}:{owner:userId,kind:'sample'};
+    const metadata=isCart?{owner:userId,kind:'cj_cart',auto_email_v1:'true',supplier_guard_v1:'true',delivery_guard_v1:'true',supplier_hash:supplierSignature(q),promo_code:q.promotion?.code||'',discount_cents:String(Math.round(q.discount*100)),recovery_opt_in:body.recoveryOptIn===true?'true':'false',cost_version:'1',cj_product_cents:String(q.supplierProductCents),cj_freight_cents:String(q.supplierFreightCents),cj_quote_at:q.quotedAt,cart_hash:signature(q),zip:q.zip,shipping_cents:String(Math.round(q.shipping*100)),...Object.fromEntries(q.supplierLines.map((i,n)=>['cart_'+n,[i.id,i.qty,i.pid,i.vid,i.origin].join(':')]))}:{owner:userId,kind:'sample'};
     const params={
       ui_mode:'form',mode:'payment',billing_address_collection:'required',
-      phone_number_collection:{enabled:false},automatic_tax:{enabled:true},submit_type:'auto',
+      phone_number_collection:{enabled:isCart},automatic_tax:{enabled:true},submit_type:'auto',
       shipping_address_collection:{allowed_countries:isCart?['US']:countries},
       name_collection:{individual:{enabled:true,optional:true}},
       saved_payment_method_options:{payment_method_save:'enabled'},
