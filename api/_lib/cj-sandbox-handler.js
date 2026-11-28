@@ -7,8 +7,8 @@ import {buildDeliveryPayloads,readDelivery} from './delivery-payload.js';
 import {cj,createCjSandboxOrder} from './cj.js';
 const hash=s=>createHash('sha256').update(s).digest('hex');
 const safeId=x=>typeof x==='string'&&/^[A-Za-z0-9_-]{1,200}$/.test(x);
-const fixedRecipient={shippingCustomerName:'Southern Cart Test',shippingPhone:'2125550100',shippingAddress:'350 5th Avenue',shippingAddress2:'',shippingCity:'New York',shippingProvince:'NY',shippingZip:'10118',shippingCountry:'United States',shippingCountryCode:'US'};
-const eligibleAddress=s=>{
+export const fixedRecipient={shippingCustomerName:'Southern Cart Test',shippingPhone:'2125550100',shippingAddress:'350 5th Avenue',shippingAddress2:'',shippingCity:'New York',shippingProvince:'NY',shippingZip:'10118',shippingCountry:'United States',shippingCountryCode:'US'};
+export const eligibleAddress=s=>{
  const d=readDelivery(s);if(!d.ok)return false;
  const a=d.address;
  return a.shippingCustomerName.toLowerCase()==='southern cart test'&&a.shippingPhone.replace(/^\+?1(?=\d{10}$)/,'')==='2125550100'&&a.shippingZip==='10118'&&a.shippingCity.toLowerCase()==='new york'&&['ny','new york'].includes(a.shippingProvince.toLowerCase())&&/^350 (5th|fifth) (ave\.?|avenue)$/i.test(a.shippingAddress)&&!a.shippingAddress2;
