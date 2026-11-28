@@ -1,11 +1,11 @@
 // Administrator: accurate CJ product variant + single-line freight quote to US.
-import {requireUser,fail} from './_lib/admin.js';
+import {requireAdminSession,fail} from './_lib/admin.js';
 import {cj,freight,parseVariants,money} from './_lib/cj.js';
 export default async function handler(req,res){
  if(req.method!=='POST')return res.status(405).json({error:'POST required'});
  res.setHeader('Cache-Control','no-store');
  try{
-  await requireUser(req,true);
+  await requireAdminSession(req);
   const {pid,vid,zip='40403',origin='CN'}=req.body||{};
   if(!/^[\w-]{8,200}$/.test(String(pid||''))||!/^[\w-]{8,200}$/.test(String(vid||'')))return res.status(400).json({error:'Choose a product variant'});
   if(!/^\d{5}$/.test(String(zip)))return res.status(400).json({error:'Enter a five-digit US ZIP'});
