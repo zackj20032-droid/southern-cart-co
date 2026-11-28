@@ -1,3 +1,4 @@
+import {cjProgress} from './cj-progress.js';
 import {Resend} from 'resend';
 import {createHash} from 'node:crypto';
 
@@ -11,6 +12,7 @@ const good=['awaiting_stripe_funds','funding_method_required'];
 function due(s,o,sim){
  if(!eligible(s)||!o.paymentVerified)return [];
  const t=[];
+ const cj=cjProgress(s);if(cj)sim={stage:cj.stage};
  // Do not replay obsolete shipping or payment notices after a refund or cancellation.
  if(o.status==='refunded')t.push('refund');
  else if(o.status==='cancellation_hold')t.push('cancellation');
@@ -32,12 +34,14 @@ export async function sendDueEmails(stripe,s,o,sim){
  const resend=new Resend(process.env.RESEND_API_KEY);
  const order=s.id.slice(-10);
  const track='SIM-TRACK-'+createHash('sha256').update(s.id).digest('hex').slice(0,16).toUpperCase();
+ const cj=cjProgress(s);
+ const cjTrack=cj?.groups.map(g=>g.tracking).filter(Boolean).join(', ')||'';
  const content={
   order:['Order confirmation','Your sandbox order was registered.'],
   payment:['Payment confirmation','Stripe confirmed the sandbox payment. Original total: '+cash(s.amount_total)+'.'],
-  processing:['Order processing','Your simulated supplier order entered processing.'],
-  shipped:['Shipment confirmation','Your simulated shipment was marked shipped. Fictional tracking: '+track+'.'],
-  delivered:['Delivery confirmation','Your simulated shipment reached the delivered stage.'],
+  processing:['Order processing',cj?'CJ sandbox confirmed processing for all supplier groups.':'Your simulated supplier order entered processing.'],
+  shipped:['Shipment confirmation',cj?'CJ sandbox confirmed shipment. Test tracking: '+cjTrack+'.':'Your simulated shipment was marked shipped. Fictional tracking: '+track+'.'],
+  delivered:['Delivery confirmation',cj?'CJ sandbox confirmed delivery for all supplier groups. No physical shipment occurred.':'Your simulated shipment reached the delivered stage.'],
   cancellation:['Cancellation confirmation','Your simulated fulfillment was placed on cancellation hold. This does not itself issue a refund.'],
   refund:['Refund confirmation','Stripe confirmed a full sandbox refund of '+cash(s.amount_total)+'.']
  };
