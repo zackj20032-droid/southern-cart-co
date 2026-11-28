@@ -3,6 +3,7 @@ import {timingSafeEqual} from 'node:crypto';
 import {cj,parseVariants,freight,money} from './_lib/cj.js';
 import {inspect,reconcile,startSimulation,notify,simulation} from './fulfillment-test.js';
 import {businessSettings} from './_lib/business-settings.js';
+import {recoverAbandoned} from './_lib/cart-recovery.js';
 import {emailState} from './_lib/order-notifications.js';
 function allowed(req){
  const expected=process.env.SC_SANDBOX_WORKER_SECRET||'',actual=String(req.headers['x-sc-worker-secret']||'');
@@ -56,6 +57,7 @@ export default async function handler(req,res){
     const after=emailState(s,o,simulation(s,o));checked++;accepted+=Math.max(0,after.accepted.length-before.accepted.length);pending+=policy.auto_emails?after.due.length:0;
    }catch{errors++;}
   }
-  return res.status(200).json({worker:'sc-sandbox-v1',kind:'orders',checked,accepted,pending,errors,candidates:candidates.length});
+  const recovery=await recoverAbandoned(stripe,policy).catch(()=>({checked:0,sent:0,errors:1}));
+  return res.status(200).json({worker:'sc-sandbox-v1',kind:'orders',checked,accepted,pending,errors,candidates:candidates.length,recovery});
  }catch(e){console.warn('Sandbox worker failed',{name:e.name});return res.status(502).json({error:'Worker failed'});}
 }
