@@ -1,3 +1,4 @@
+import {cjProgress} from './cj-progress.js';
 import Stripe from 'stripe';
 import {createClient} from '@supabase/supabase-js';
 import {inspect,simulation} from '../fulfillment-test.js';
@@ -16,8 +17,9 @@ export default async function handler(req,res){
   const orders=await Promise.all(own.map(async s=>{
    const base={ref:s.id.slice(-10),created:s.created,total:s.amount_total};
    try{const o=await inspect(stripe,s),sim=simulation(s,o),l=await stripe.checkout.sessions.listLineItems(s.id,{limit:100});
-    const status=o.status==='refunded'?'Refunded':o.status==='refund_pending'?'Refund pending':o.status==='partially_refunded'?'Partially refunded':o.status==='cancellation_hold'?'Cancelled / held':sim?.stage==='delivered'?'Simulated delivery':sim?.stage==='shipped'?'Simulated shipment':sim&&sim.stage!=='on_hold'?'Simulated processing':o.paymentVerified?'Payment received — awaiting fulfillment':'Payment verification pending';
-    return {...base,status,tracking:sim?.tracking||null,refund:o.refundAmount||0,items:l.data.map(x=>({name:x.description,quantity:x.quantity,total:x.amount_total}))};
+    const cj=cjProgress(s);
+    const status=o.status==='refunded'?'Refunded':o.status==='refund_pending'?'Refund pending':o.status==='partially_refunded'?'Partially refunded':o.status==='cancellation_hold'?'Cancelled / held':cj?({'awaiting':'CJ sandbox — awaiting supplier confirmation','processing':'CJ sandbox — processing','shipped':'CJ sandbox — shipped','delivered':'CJ sandbox — delivered'}[cj.stage]):sim?.stage==='delivered'?'Simulated delivery':sim?.stage==='shipped'?'Simulated shipment':sim&&sim.stage!=='on_hold'?'Simulated processing':o.paymentVerified?'Payment received — awaiting fulfillment':'Payment verification pending';
+    return {...base,status,tracking:cj?null:sim?.tracking||null,cjProgress:cj,refund:o.refundAmount||0,items:l.data.map(x=>({name:x.description,quantity:x.quantity,total:x.amount_total}))};
    }catch{return {...base,status:'Verification unavailable',items:[]};}
   }));
   return res.status(200).json({orders,limited:page.has_more||own.length===20});
