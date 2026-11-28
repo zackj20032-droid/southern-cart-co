@@ -1,4 +1,5 @@
 import Stripe from 'stripe';
+import {businessSettings} from './_lib/business-settings.js';
 import {requireAdminSession} from './_lib/admin.js';
 
 const int=n=>Number.isSafeInteger(n)?n:null;
@@ -33,13 +34,13 @@ async function order(stripe,s){
   }
   const refunded=base.refunds>=base.gross;
   const cancel=s.metadata?.sandbox_cancel_requested==='true';
-  base.status=refunded?'refunded':base.pendingRefunds>0?'refund_pending':charge.disputed?'dispute_hold':base.refunds>0?'partial_refund_hold':cancel?'cancellation_hold':pi.review||charge.outcome?.risk_level!=='normal'?'risk_hold':'paid';
+  base.status=refunded?'refunded':base.pendingRefunds>0?'refund_pending':charge.disputed?'dispute_hold':base.refunds>0?'partial_refund_hold':cancel?'cancellation_hold':pi.review||charge.outcome?.risk_level!=='normal'?'risk_hold':s.metadata?.sandbox_manual_hold==='true'?'manual_hold':'paid';
   base.hold=base.status!=='paid';
   base.availableOn=tx?.available_on??null;
   base.balanceStatus=tx?.status??null;
   // No real CJ orders have been placed, even for simulated delivered orders.
   const cost=base.cjProducts!==null&&base.cjFreight!==null?base.cjProducts+base.cjFreight:null;
-  if(base.status==='paid'){
+  if(base.status==='paid'||base.status==='manual_hold'){
    base.estimatedFunding=cost;
    if(base.netReceipts!==null&&base.tax!==null&&cost!==null)base.projectedContribution=base.netReceipts-base.tax-cost;
   }else if(refunded||cancel){base.estimatedFunding=0;}
@@ -55,7 +56,8 @@ export default async function handler(req,res){
  if(process.env.VERCEL_ENV!=='preview'||process.env.STRIPE_CHECKOUT_TEST_ENABLED!=='true'||!/^(sk|rk)_test_/.test(process.env.STRIPE_SECRET_KEY||''))return res.status(503).json({error:'Finance sandbox disabled'});
  if(req.method!=='GET')return res.status(405).json({error:'GET required'});
  try{
-  await requireAdminSession(req);
+  const {client}=await requireAdminSession(req);
+  const policy=await businessSettings(client);
   const stripe=new Stripe(process.env.STRIPE_SECRET_KEY,{apiVersion:'2026-03-25.dahlia',maxNetworkRetries:1,timeout:10000});
   const [balance,page]=await Promise.all([stripe.balance.retrieve(),stripe.checkout.sessions.list({limit:100,status:'complete'})]);
   if(balance.livemode!==false)throw Error('Live balance refused');
@@ -63,7 +65,7 @@ export default async function handler(req,res){
   const rows=[];
   for(let i=0;i<Math.min(carts.length,20);i+=4)rows.push(...await Promise.all(carts.slice(i,i+4).map(s=>order(stripe,s))));
   const pending=usd(balance.pending),available=usd(balance.available);
-  const outstanding=rows.filter(r=>r.status==='paid');
+  const outstanding=rows.filter(r=>['paid','manual_hold'].includes(r.status));
   const unknownFunding=outstanding.filter(r=>r.estimatedFunding===null).length;
   const unresolved=rows.filter(r=>!['paid','refunded','cancellation_hold'].includes(r.status)).length;
   const knownFunding=outstanding.reduce((n,r)=>n+(r.estimatedFunding??0),0);
@@ -73,7 +75,9 @@ export default async function handler(req,res){
   const eligible=rows.filter(r=>r.status==='paid'&&r.projectedContribution!==null);
   const projectedKnown=eligible.reduce((n,r)=>n+r.projectedContribution,0);
   const allKnown=!truncated&&!unknownFunding&&!unresolved&&reserve!==null&&pendingRefunds!==null&&available!==null;
-  const fundingGap=allKnown?Math.max(0,knownFunding-Math.max(0,available-reserve-pendingRefunds)):null;
-  return res.status(200).json({mode:'sandbox',scope:'Latest 20 completed USD CJ cart payments (from latest 100 completed Checkout sessions)',truncated,asOf:new Date().toISOString(),balance:{available,pending},summary:{orders:rows.length,gross:sum(rows,'gross'),merchandise:sum(rows,'merchandise'),shipping:sum(rows,'shipping'),taxCollected:sum(rows,'tax'),taxReserve:reserve,refunds:sum(rows,'refunds'),pendingRefunds,fees:sum(rows,'fees'),netReceipts:sum(rows,'netReceipts'),knownFunding,unknownFunding,unresolved,projectedKnown,projectedCount:eligible.length,outstandingCount:outstanding.length,fundingGap},rows});
+  const contingency=rows.every(r=>Number.isSafeInteger(r.gross)&&Number.isSafeInteger(r.refunds))?rows.reduce((n,r)=>n+Math.ceil(Math.max(0,r.gross-r.refunds)*policy.refund_reserve_pct/100),0):null;
+  const spendable=allKnown&&contingency!==null?Math.max(0,available-reserve-pendingRefunds-contingency):null;
+  const fundingGap=spendable!==null?Math.max(0,knownFunding-spendable):null;
+  return res.status(200).json({mode:'sandbox',scope:'Latest 20 completed USD CJ cart payments (from latest 100 completed Checkout sessions)',truncated,asOf:new Date().toISOString(),balance:{available,pending},summary:{orders:rows.length,gross:sum(rows,'gross'),merchandise:sum(rows,'merchandise'),shipping:sum(rows,'shipping'),taxCollected:sum(rows,'tax'),taxReserve:reserve,refunds:sum(rows,'refunds'),pendingRefunds,fees:sum(rows,'fees'),netReceipts:sum(rows,'netReceipts'),knownFunding,unknownFunding,unresolved,contingency,refundReservePct:policy.refund_reserve_pct,spendable,projectedKnown,projectedCount:eligible.length,outstandingCount:outstanding.length,fundingGap},rows});
  }catch(e){console.warn('Sandbox financial overview unavailable',{name:e.name,code:e.code});return res.status(e.status===401||e.status===403?e.status:502).json({error:e.status===401?'Sign in again.':e.status===403?'Administrator access required.':'Unable to retrieve verified sandbox financial data.'});}
 }
