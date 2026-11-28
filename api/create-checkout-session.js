@@ -1,5 +1,5 @@
 import Stripe from 'stripe';
-import { requireUser } from './_lib/admin.js';
+import { createClient } from '@supabase/supabase-js';
 
 const countries = 'AG AI AW BB BL BM BQ BS BZ CR CW DM DO GD GL GP GT HN HT JM KN KY LC MF MQ MS NI PA PM PR SV SX TC TT VC VG CA MX US AR BO BR BV CL CO EC FK GF GS GY PE PY SR UY VE AD AL AT AX BA BE BG BY CH CZ DE DK EE ES FI FO FR GB GG GI GR HR HU IE IM IS IT JE LI LT LU LV MC MD ME MK MT NL NO PL PT RO RS RU SE SI SJ SK SM UA VA AO BF BI BJ BW CD CF CG CI CM CV DJ DZ EG ER ET GA GH GM GN GQ GW IO KE KM LR LS LY MA MG ML MZ NA NE NG RE RW SC SH SL SN SO SS ST SZ TD TF TG TN TZ UG YT ZA ZM ZW AE AF AM AZ BD BH BN BT CN CY GE HK ID IL IN IQ JO JP KG KH KR KW KZ LA LB LK MM MN MO MV MY NP OM PH PK QA SA SG TH TJ TL TM TR TW UZ VN YE AU CK FJ GU KI NC NR NU NZ PF PG PN SB TK TO TV VU WF WS'.split(' ');
 
@@ -9,8 +9,20 @@ export default async function handler(req, res) {
   if (process.env.STRIPE_CHECKOUT_TEST_ENABLED !== 'true' || process.env.VERCEL_ENV === 'production') {
     return res.status(503).json({ error: 'Checkout sandbox is disabled' });
   }
-  try { await requireUser(req, true); }
-  catch (error) { return res.status(error.status === 403 ? 403 : error.status === 401 ? 401 : 503).json({ error: 'Administrator sign-in required or authentication unavailable' }); }
+  const jwt = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!jwt) return res.status(401).json({ error: 'Administrator sign-in required' });
+  try {
+    const url = process.env.VITE_SUPABASE_URL, anon = process.env.VITE_SUPABASE_ANON_KEY;
+    if (!url || !anon) throw Error('Auth configuration missing');
+    const client = createClient(url, anon, { auth: { persistSession: false, autoRefreshToken: false }, global: { headers: { Authorization: 'Bearer ' + jwt } } });
+    const { data: { user }, error } = await client.auth.getUser(jwt);
+    if (error || !user) return res.status(401).json({ error: 'Session expired. Sign in again.' });
+    const { data: role, error: roleError } = await client.from('staff_roles').select('role').eq('user_id', user.id).maybeSingle();
+    if (roleError) return res.status(503).json({ error: 'Unable to verify administrator status' });
+    if (role?.role !== 'admin') return res.status(403).json({ error: 'Administrator access required' });
+  } catch {
+    return res.status(503).json({ error: 'Authentication unavailable' });
+  }
   const key = process.env.STRIPE_SECRET_KEY || '';
   if (!/^(sk|rk)_test_/.test(key)) return res.status(503).json({ error: 'Configure a Stripe sandbox server key' });
   const price = process.env.STRIPE_TEST_PRICE_ID || 'price_...';
