@@ -1,32 +1,48 @@
 // Secure CJ API client. Never import this module in src/browser code.
 const BASE='https://developers.cjdropshipping.com/api2.0/v1';
-let cache={token:null,until:0};
+let cache={token:null,until:0}, tokenPending=null, lastStart=0, queue=Promise.resolve();
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+function spaced(){const next=queue.then(async()=>{await delay(Math.max(0,lastStart+1100-Date.now()));lastStart=Date.now()});queue=next.catch(()=>{});return next;}
 async function jsonFetch(url, options={}){
+ await spaced();
  const ctrl=new AbortController(); const timeout=setTimeout(()=>ctrl.abort(),15000);
  try{
   const r=await fetch(url,{...options,signal:ctrl.signal});
   const data=await r.json().catch(()=>({}));
-  if(!r.ok||data.result===false||data.success===false){const msg=data.message||`CJ error ${r.status}`;throw Error(String(msg).slice(0,220));}
+  if(!r.ok||data.result===false||data.success===false){
+   console.warn('CJ API request failed',{endpoint:new URL(url).pathname,status:r.status,code:data.code,requestId:data.requestId});
+   const limited=r.status===429||String(data.code)==='1600200';
+   throw Object.assign(Error(limited?'CJ is rate-limiting requests. Please retry shortly.':'CJ request failed'+(data.code?' (code '+data.code+')':'')+'.'),{status:limited?429:502,cjRateLimited:limited});
+  }
   return data.data;
  }finally{clearTimeout(timeout)}
 }
+async function retry(url,options){
+ try{return await jsonFetch(url,options)}catch(e){if(!e.cjRateLimited)throw e;await delay(1500);return jsonFetch(url,options);}
+}
 async function token(){
  if(cache.token&&Date.now()<cache.until)return cache.token;
+ if(tokenPending)return tokenPending;
  if(!process.env.CJ_API_KEY)throw Error('CJ_API_KEY is missing');
- const d=await jsonFetch(`${BASE}/authentication/getAccessToken`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({apiKey:process.env.CJ_API_KEY})});
- if(!d?.accessToken)throw Error('CJ authentication returned no access token');
- cache={token:d.accessToken,until:Date.now()+60*60*1000};return cache.token;
+ tokenPending=(async()=>{
+  const d=await retry(`${BASE}/authentication/getAccessToken`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({apiKey:process.env.CJ_API_KEY})});
+  if(!d?.accessToken)throw Error('CJ authentication returned no access token');
+  const expiry=Date.parse(d.accessTokenExpiryDate||'');
+  cache={token:d.accessToken,until:Math.min(Date.now()+24*60*60*1000,Number.isFinite(expiry)?expiry-60000:Date.now()+60*60*1000)};
+  return cache.token;
+ })();
+ try{return await tokenPending}finally{tokenPending=null;}
 }
 export async function cj(path,params=null,body=null){
  const access=await token();let url=BASE+path;
  if(params)url+='?'+new URLSearchParams(params).toString();
- return jsonFetch(url,{method:body?'POST':'GET',headers:{'CJ-Access-Token':access,...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
+ return retry(url,{method:body?'POST':'GET',headers:{'CJ-Access-Token':access,...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
 }
-const price=x=>{const n=Number(x);return Number.isFinite(n)&&n>0?n:null};
+const price=x=>{if(x===null||x===undefined||x==='')return null;const n=Number(x);return Number.isFinite(n)&&n>0?n:null};
 export const money=x=>Math.round(Number(x)*100)/100;
 export function parseVariants(data){
- const arr=Array.isArray(data)?data:Array.isArray(data?.list)?data.list:[];
- return arr.map(v=>({vid:String(v.vid||v.id||''),sku:String(v.variantSku||''),label:String(v.variantKey||v.variantNameEn||v.variantSku||'Variant'),image:v.variantImage||'',cost:price(v.variantSellPrice),weight:Number(v.variantWeight)||null})).filter(v=>v.vid&&v.cost!==null);
+ const arr=Array.isArray(data)?data:Array.isArray(data?.list)?data.list:Array.isArray(data?.variants)?data.variants:[];
+ return arr.filter(v=>v&&typeof v==='object').map(v=>({vid:String(v.vid||v.id||''),sku:String(v.variantSku||''),label:String(v.variantKey||v.variantNameEn||v.variantSku||'Variant'),image:v.variantImage||'',cost:price(v.variantSellPrice),weight:Number(v.variantWeight)||null})).filter(v=>v.vid&&v.cost!==null);
 }
 export async function freight(items,zip,origin){
  const data=await cj('/logistic/freightCalculate',null,{
