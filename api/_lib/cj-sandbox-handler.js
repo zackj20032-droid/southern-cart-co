@@ -7,7 +7,7 @@ import {buildDeliveryPayloads,readDelivery} from './delivery-payload.js';
 import {cj,createCjSandboxOrder,simulateCjSandboxStep,confirmCjSandboxOrder} from './cj.js';
 const hash=s=>createHash('sha256').update(s).digest('hex');
 const safeId=x=>typeof x==='string'&&/^[A-Za-z0-9_-]{1,200}$/.test(x);
-import {fixedRecipient,eligibleAddress,snapshot,saveSnapshot,cjProgress} from './cj-progress.js';
+import {fixedRecipient,eligibleAddress,snapshot,readVerifiedCjOrder,saveSnapshot,cjProgress} from './cj-progress.js';
 export {fixedRecipient,eligibleAddress};
 const publicRow=r=>({reference:r.reference,origin:r.origin,state:r.state,cjOrderId:r.cj_order_id,status:r.cj_status,updatedAt:r.updated_at,source:r.submission_source});
 export default async function handler(req,res){
@@ -24,11 +24,11 @@ export default async function handler(req,res){
   const record=async(reference,patch)=>{const {error,data}=await client.from('sandbox_cj_order_attempts').update({...patch,updated_at:new Date().toISOString()}).eq('reference',reference).select('reference').single();if(error||!data)throw Error('Attempt result could not be saved; reconcile by reference')};
   const reconcile=async(row)=>{
    try{
-    const d=await cj('/shopping/order/getOrderDetail',{orderId:row.cj_order_id||row.reference});
+    const d=await readVerifiedCjOrder(s,row);
     if(!d||!(d.isSandbox===1||d.isSandbox==='1'||d.isSandbox===true)||d.orderNum!==row.reference||!safeId(d.orderId))return;
     const verified=snapshot(s,d,row);if(!verified)return;
     const status=verified.status;
-    await record(row.reference,{state:'verified',cj_order_id:d.orderId,cj_status:status});
+    await record(row.reference,{state:'verified',cj_order_id:row.cj_order_id||d.orderId,cj_status:status});
     await saveSnapshot(stripe,s,row.origin,verified);
    }catch{/* Preserve the existing claim. Never resubmit an ambiguous order. */}
   };
@@ -39,7 +39,7 @@ export default async function handler(req,res){
    if(confirm!==true||!testRecipient||!['confirm','pay','processing','tracking','shipped','delivered'].includes(step))return res.status(400).json({error:'Confirmed designated sandbox test required'});
    const o=await inspect(stripe,s);if(o.status!=='funding_method_required'||!o.paymentVerified)return res.status(409).json({error:'Sandbox order is on payment or fulfillment hold'});
    const row=(await list()).find(r=>r.reference===reference&&safeId(r.cj_order_id));if(!row)return res.status(404).json({error:'CJ sandbox order not found'});
-   const d=await cj('/shopping/order/getOrderDetail',{orderId:row.cj_order_id});if(!snapshot(s,d,row))return res.status(409).json({error:'CJ sandbox identity could not be verified'});
+   const d=await readVerifiedCjOrder(s,row);if(!snapshot(s,d,row))return res.status(409).json({error:'CJ sandbox identity could not be verified'});
    if(step==='confirm'){
     if(!['CREATED','IN_CART'].includes(d.orderStatus))return res.status(409).json({error:'CJ order is already past confirmation. Refresh order status.'});
     try{await confirmCjSandboxOrder(d,row.reference);await stripe.checkout.sessions.update(s.id,{metadata:{['cj_block_'+row.origin]:''}});}catch(e){await reconcile(row);if(e.cjReasons?.includes(2))await stripe.checkout.sessions.update(s.id,{metadata:{['cj_block_'+row.origin]:'Supplier inventory insufficient (CJ reason 2). Order held; do not pay or resubmit.'}});return res.status(409).json({error:'CJ sandbox '+(e.cjPhase||'confirmation')+' rejected'+(e.cjCode?' (code '+e.cjCode+')':'')+(e.cjReasons?.length?' — supplier reason codes '+e.cjReasons.join(', '):'')+'. No real payment was initiated. Refresh status before retrying.'});}
