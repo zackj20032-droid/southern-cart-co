@@ -11,7 +11,7 @@ export function origins(s){const groups=Object.entries(s.metadata||{}).filter(([
 export function snapshot(s,d,row){
  const ref='SC-'+createHash('sha256').update(s.id).digest('hex').slice(0,30)+'-'+row.origin;
  if(!origins(s).includes(row.origin)||row.reference!==ref||!d||![1,'1',true].includes(d.isSandbox)||d.orderNum!==ref||typeof d.orderId!=='string'||!/^[A-Za-z0-9_-]{1,200}$/.test(d.orderId)||(row.cj_order_id&&row.cj_order_id!==d.orderId))return null;
- const status=statuses.includes(d.orderStatus)?d.orderStatus:'UNKNOWN';
+ const status=d.orderStatus==='UNSHIPPED'&&['PENDING','PROCESSING'].includes(d.subStatus)?d.subStatus:statuses.includes(d.orderStatus)?d.orderStatus:'UNKNOWN';
  const tracking=typeof d.trackNumber==='string'&&/^[A-Za-z0-9_-]{1,64}$/.test(d.trackNumber)?d.trackNumber:null;
  return {status,tracking,checkedAt:Math.floor(Date.now()/1000)};
 }
