@@ -94,7 +94,7 @@ export default function StripeCheckoutTest({token,items=[],zip=''}) {
  useEffect(()=>{if(request)panel.current?.scrollIntoView({block:'start',behavior:'auto'})},[request]);
  if(!token||import.meta.env.VITE_STRIPE_CHECKOUT_TEST_ENABLED!=='true')return null;
  return <section ref={panel} className={request?'stripe-test-panel stripe-test-open':'stripe-test-panel'} aria-label="Administrator Stripe sandbox">
-  <p>Administrator sandbox only. Cart tests include live CJ quotes but do not create or submit orders.</p>
+  <p>Administrator sandbox only. Cart tests use live CJ inventory and shipping quotes. Eligible paid test orders can be submitted to CJ in sandbox mode. No real supplier payment or shipment is initiated.</p>
   {request?<button type="button" className="btn secondary full" onClick={()=>setRequest(null)}>Close Stripe test</button>:<>
    <label>Sandbox promotion code (optional)<input maxLength={24} value={promoCode} onChange={e=>setPromoCode(e.target.value.toUpperCase())} placeholder="TEST10"/></label>
    <label><input type="checkbox" checked={recoveryOptIn} onChange={e=>setRecoveryOptIn(e.target.checked)}/> Opt in to one sandbox checkout reminder (configured test inbox only)</label>
