@@ -4,14 +4,14 @@ import {inspect} from '../fulfillment-test.js';
 import {checkSupplier} from './supplier-guard.js';
 import {buildDeliveryPayloads} from './delivery-payload.js';
 import {simulationGate,businessSettings} from './business-settings.js';
-import {cj,createCjSandboxOrder} from './cj.js';
+import {cj,createCjSandboxOrder,confirmCjSandboxOrder,simulateCjSandboxStep} from './cj.js';
 
 const endpoint='https://kazqnhkhikxyijijkocl.supabase.co/functions/v1/sc-cj-sandbox-ledger';
 const safeId=x=>typeof x==='string'&&/^[A-Za-z0-9_-]{1,200}$/.test(x);
 export function autoCjEligible(s,policy){
  return policy?.auto_simulation===true&&s.livemode===false&&s.status==='complete'&&s.payment_status==='paid'&&s.metadata?.kind==='cj_cart'&&s.metadata?.cj_auto_v1==='true'&&eligibleAddress(s);
 }
-export async function autoCjSandbox(stripe,s,policy,nonce){
+export async function autoCjSandbox(stripe,s,policy,nonce,diagnostic=null){
  if(process.env.VERCEL_ENV!=='preview'||process.env.STRIPE_CHECKOUT_TEST_ENABLED!=='true'||!/^(sk|rk)_test_/.test(process.env.STRIPE_SECRET_KEY||'')||!eligibleAddress(s)||typeof nonce!=='string'||!/^[0-9a-f-]{36}$/i.test(nonce))return {state:'skipped'};
  const hash=createHash('sha256').update(s.id).digest('hex');
  const ledger=async(action,row={},extra={})=>{
@@ -29,6 +29,40 @@ export async function autoCjSandbox(stripe,s,policy,nonce){
    await saveSnapshot(stripe,s,row.origin,verified);return true;
   }catch{return false;}
  };
+ if(diagnostic){
+  const row=rows.find(r=>r.reference===diagnostic&&safeId(r.cj_order_id));
+  if(!row||row.reference!=='SC-'+hash.slice(0,30)+'-'+row.origin)return {state:'diagnostic_no_verified_order'};
+  const fresh=await stripe.checkout.sessions.retrieve(s.id);
+  const o=await inspect(stripe,fresh);
+  if(!eligibleAddress(fresh)||o.status!=='funding_method_required'||!o.paymentVerified||simulationGate(fresh,o,{...policy,funding_mode:'strict'},true))return {state:'diagnostic_held'};
+  let phase='read';
+  try{
+   const read=async()=>{const d=await cj('/shopping/order/getOrderDetail',{orderId:row.cj_order_id});const snap=snapshot(fresh,d,row);if(!snap)throw Error('CJ identity verification failed');return {d,snap};};
+   let {d,snap}=await read();
+   const save=async()=>{await ledger('verified',row,{p_id:d.orderId,p_status:snap.status});await saveSnapshot(stripe,fresh,row.origin,snap);};
+   await save();
+   // Each explicitly queued diagnostic performs a single state-dependent step, never retries blindly.
+   if(['CREATED','IN_CART'].includes(snap.status)){phase='confirm';await confirmCjSandboxOrder(d,row.reference);}
+   else{
+    const code=d.cjOrderCode;
+    if(!/^SD[0-9]{8,40}$/.test(code||''))return {state:'diagnostic_no_suborder'};
+    if(snap.status==='UNPAID')phase='pay';
+    else if(snap.status==='PENDING')phase='processing';
+    else if(snap.status==='PROCESSING'&&!snap.tracking)phase='tracking';
+    else if(snap.status==='PROCESSING')phase='shipped';
+    else if(snap.status==='SHIPPED')phase='delivered';
+    else return {state:'diagnostic_no_action',supplierStatus:snap.status};
+    await simulateCjSandboxStep(code,phase);
+   }
+   ({d,snap}=await read());await save();
+   console.info('CJ diagnostic result',{phase,supplierStatus:snap.status,trackingPresent:Boolean(snap.tracking)});
+   return {state:'diagnostic_verified',phase,supplierStatus:snap.status,trackingPresent:Boolean(snap.tracking)};
+  }catch(e){
+   await reconcile(row);
+   const result={state:'diagnostic_blocked',phase:e.cjPhase||phase,code:e.cjCode||null,reasons:e.cjReasons||[]};
+   console.warn('CJ diagnostic blocked',result);return result;
+  }
+ }
  // Existing claims, even uncertain ones, can only be reconciled, never resubmitted.
  let synced=0;for(const row of rows)if(await reconcile(row))synced++;
  if(origins(s).length&&origins(s).every(origin=>rows.some(r=>r.origin===origin)))return {state:synced===rows.length?'synced':'review',synced};
