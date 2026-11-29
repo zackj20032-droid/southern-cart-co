@@ -42,7 +42,7 @@ export default async function handler(req,res){
    const d=await cj('/shopping/order/getOrderDetail',{orderId:row.cj_order_id});if(!snapshot(s,d,row))return res.status(409).json({error:'CJ sandbox identity could not be verified'});
    if(step==='confirm'){
     if(!['CREATED','IN_CART'].includes(d.orderStatus))return res.status(409).json({error:'CJ order is already past confirmation. Refresh order status.'});
-    try{await confirmCjSandboxOrder(d,row.reference);}catch(e){await reconcile(row);return res.status(409).json({error:'CJ sandbox '+(e.cjPhase||'confirmation')+' rejected'+(e.cjCode?' (code '+e.cjCode+')':'')+(e.cjReasons?.length?' — supplier reason codes '+e.cjReasons.join(', '):'')+'. No real payment was initiated. Refresh status before retrying.'});}
+    try{await confirmCjSandboxOrder(d,row.reference);await stripe.checkout.sessions.update(s.id,{metadata:{['cj_block_'+row.origin]:''}});}catch(e){await reconcile(row);if(e.cjReasons?.includes(2))await stripe.checkout.sessions.update(s.id,{metadata:{['cj_block_'+row.origin]:'Supplier inventory insufficient (CJ reason 2). Order held; do not pay or resubmit.'}});return res.status(409).json({error:'CJ sandbox '+(e.cjPhase||'confirmation')+' rejected'+(e.cjCode?' (code '+e.cjCode+')':'')+(e.cjReasons?.length?' — supplier reason codes '+e.cjReasons.join(', '):'')+'. No real payment was initiated. Refresh status before retrying.'});}
     await reconcile(row);
     return res.json({testRecipient,rows:(await list()).map(publicRow),progress:cjProgress(await stripe.checkout.sessions.retrieve(s.id)),realOrdersEnabled:false});
    }
