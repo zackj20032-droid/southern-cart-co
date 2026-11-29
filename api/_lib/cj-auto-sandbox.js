@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {eligibleAddress,fixedRecipient,snapshot,saveSnapshot,origins} from './cj-progress.js';
+import {eligibleAddress,fixedRecipient,snapshot,readVerifiedCjOrder,saveSnapshot,origins} from './cj-progress.js';
 import {inspect} from '../fulfillment-test.js';
 import {checkSupplier} from './supplier-guard.js';
 import {buildDeliveryPayloads} from './delivery-payload.js';
@@ -22,10 +22,10 @@ export async function autoCjSandbox(stripe,s,policy,nonce,diagnostic=null){
  if(!Array.isArray(rows))throw Error('CJ ledger response invalid');
  const reconcile=async(row)=>{
   try{
-   const d=await cj('/shopping/order/getOrderDetail',{orderId:row.cj_order_id||row.reference});
+   const d=await readVerifiedCjOrder(s,row);
    if(!d||![1,'1',true].includes(d.isSandbox)||d.orderNum!==row.reference||!safeId(d.orderId))return false;
    const verified=snapshot(s,d,row);if(!verified)return false;
-   if(await ledger('verified',row,{p_id:d.orderId,p_status:verified.status})!==true)return false;
+   if(await ledger('verified',row,{p_id:row.cj_order_id||d.orderId,p_status:verified.status})!==true)return false;
    await saveSnapshot(stripe,s,row.origin,verified);return true;
   }catch{return false;}
  };
@@ -37,9 +37,9 @@ export async function autoCjSandbox(stripe,s,policy,nonce,diagnostic=null){
   if(!eligibleAddress(fresh)||o.status!=='funding_method_required'||!o.paymentVerified||simulationGate(fresh,o,{...policy,funding_mode:'strict'},true))return {state:'diagnostic_held'};
   let phase='read';
   try{
-   const read=async()=>{const d=await cj('/shopping/order/getOrderDetail',{orderId:row.cj_order_id});const snap=snapshot(fresh,d,row);if(!snap)throw Error('CJ identity verification failed');return {d,snap};};
+   const read=async()=>{const d=await readVerifiedCjOrder(fresh,row);const snap=snapshot(fresh,d,row);if(!snap)throw Error('CJ identity verification failed');return {d,snap};};
    let {d,snap}=await read();
-   const save=async()=>{await ledger('verified',row,{p_id:d.orderId,p_status:snap.status});await saveSnapshot(stripe,fresh,row.origin,snap);};
+   const save=async()=>{await ledger('verified',row,{p_id:row.cj_order_id||d.orderId,p_status:snap.status});await saveSnapshot(stripe,fresh,row.origin,snap);};
    await save();
    // Each explicitly queued diagnostic performs a single state-dependent step, never retries blindly.
    if(['CREATED','IN_CART'].includes(snap.status)){phase='confirm';await confirmCjSandboxOrder(d,row.reference);}
