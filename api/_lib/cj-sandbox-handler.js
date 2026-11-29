@@ -46,12 +46,15 @@ export default async function handler(req,res){
     await reconcile(row);
     return res.json({testRecipient,rows:(await list()).map(publicRow),progress:cjProgress(await stripe.checkout.sessions.retrieve(s.id)),realOrdersEnabled:false});
    }
+   const current=snapshot(s,d,row);
+   const allowed={processing:['PENDING'],tracking:['PENDING','PROCESSING','UNSHIPPED','SHIPPED','DELIVERED'],shipped:['PROCESSING'],delivered:['SHIPPED']};
+   if(allowed[step]&&!allowed[step].includes(current.status)){await reconcile(row);return res.status(409).json({error:'CJ currently reports '+current.status+'. '+({processing:'Simulate payment first (PENDING required).',tracking:'A paid, open order is required.',shipped:'Mark processing first (PROCESSING required).',delivered:'Mark shipped first.'}[step])});}
    if(step==='pay'&&d.orderStatus!=='UNPAID')return res.status(409).json({error:'CJ status is '+(snapshot(s,d,row)?.status||'UNKNOWN')+'. Confirm the sandbox order first; simulated payment requires UNPAID.'});
    // CJ distinguishes the internal order ID from its sandbox sub-order code.
    const code=typeof d.cjOrderCode==='string'&&/^SD[0-9]{8,40}$/.test(d.cjOrderCode)?d.cjOrderCode:null;
    if(!code)return res.status(409).json({error:'CJ has not returned a valid sandbox sub-order code for this order. Refresh the status; do not create another order.'});
    try{await simulateCjSandboxStep(code,step);}
-   catch(e){return res.status(409).json({error:e.cjCode==='803'?'CJ could not find the verified sandbox sub-order (803). No new order or payment was created.':e.cjCode==='812'?'CJ rejected simulated payment in the current order state (812). Refresh the confirmed order status before retrying.':e.cjCode==='819'?'CJ requires a paid, open sandbox order before setting tracking (819).':e.cjCode?'CJ rejected this sandbox step (code '+e.cjCode+'). Refresh status before retrying.':'CJ sandbox step unavailable. Refresh status before retrying.'});}
+   catch(e){return res.status(409).json({error:e.cjCode==='803'?'CJ could not find the verified sandbox sub-order (803). No new order or payment was created.':e.cjCode==='812'?'CJ rejected simulated payment in the current order state (812). Refresh the confirmed order status before retrying.':e.cjCode==='816'?'CJ rejected the transition from '+current.status+' for '+step+' (816). Do not repeat this step; refresh the supplier status.':e.cjCode==='819'?'CJ requires a paid, open sandbox order before setting tracking (819).':e.cjCode?'CJ rejected this sandbox step (code '+e.cjCode+'). Refresh status before retrying.':'CJ sandbox step unavailable. Refresh status before retrying.'});}
    await reconcile(row);
    return res.json({testRecipient,rows:(await list()).map(publicRow),progress:cjProgress(await stripe.checkout.sessions.retrieve(s.id)),realOrdersEnabled:false});
   }
