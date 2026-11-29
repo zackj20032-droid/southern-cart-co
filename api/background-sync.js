@@ -4,7 +4,7 @@ import {cj,parseVariants,freight,money} from './_lib/cj.js';
 import {inspect,reconcile,startSimulation,notify,simulation} from './fulfillment-test.js';
 import {businessSettings} from './_lib/business-settings.js';
 import {recoverAbandoned} from './_lib/cart-recovery.js';
-import {eligibleAddress} from './_lib/cj-progress.js';
+import {eligibleAddress,origins} from './_lib/cj-progress.js';
 import {autoCjEligible,autoCjSandbox} from './_lib/cj-auto-sandbox.js';
 import {emailState} from './_lib/order-notifications.js';
 function allowed(req){
@@ -56,6 +56,31 @@ export default async function handler(req,res){
    return res.status(200).json({worker:'sc-sandbox-v1',kind:'orders',checked:candidate?1:0,accepted:0,pending:0,errors:result.state==='diagnostic_blocked'?1:0,candidates:candidates.length,cjSandbox:result});
   }
   let checked=0,accepted=0,pending=0,errors=0;
+  const now=Math.floor(Date.now()/1000), started=Date.now();
+  // Old archived test orders remain visible but cannot create new supplier submissions.
+  const eligible=candidates.filter(s=>eligibleAddress(s)&&origins(s).length);
+  const terminal=s=>origins(s).every(origin=>{try{return ['DELIVERED','CANCELLED','CLOSED','TRASH'].includes(JSON.parse(s.metadata?.['cj_status_'+origin]||'null')?.status)}catch{return false}});
+  const ready=s=>Number(s.metadata?.cj_next_check||0)<=now;
+  const newOrders=eligible.filter(s=>s.created>1795930851&&autoCjEligible(s,policy)&&!terminal(s)&&s.metadata?.cj_all_claimed!=='true'&&ready(s)).sort((a,b)=>b.created-a.created);
+  let cjSandbox={state:'skipped'},statusSync={state:'skipped'};
+  const candidate=newOrders[0];
+  if(candidate){
+   try{
+    cjSandbox=await autoCjSandbox(stripe,candidate,policy,body.jobNonce);
+    const claimed=cjSandbox.allClaimed===true;
+    const retry=cjSandbox.state==='held'?300:120;
+    await stripe.checkout.sessions.update(candidate.id,{metadata:{cj_queue_state:cjSandbox.state,cj_queue_reason:cjSandbox.reason||'',cj_next_check:String(now+retry),...(claimed?{cj_all_claimed:'true'}:{})}});
+   }catch{
+    cjSandbox={state:'review_required',reason:'Worker or ledger unavailable; no blind resubmission'};
+    await stripe.checkout.sessions.update(candidate.id,{metadata:{cj_queue_state:cjSandbox.state,cj_queue_reason:cjSandbox.reason,cj_next_check:String(now+300)}}).catch(()=>{});
+   }
+   console.info('CJ submission outcome',{ref:candidate.id.slice(-10),...cjSandbox});
+  }
+  // Reconcile existing claims separately; delivered orders do not consume a status slot.
+  const statusCandidates=eligible.filter(s=>s.id!==candidate?.id&&!terminal(s)&&(s.metadata?.cj_all_claimed==='true'||origins(s).some(origin=>s.metadata?.['cj_status_'+origin])||s.created<=1795930851));
+  const statusCandidate=statusCandidates.length?statusCandidates[Math.floor(now/300)%statusCandidates.length]:null;
+  if(statusCandidate&&Date.now()-started<20000){try{statusSync=await autoCjSandbox(stripe,statusCandidate,policy,body.jobNonce,null,true);if(statusSync.allClaimed)await stripe.checkout.sessions.update(statusCandidate.id,{metadata:{cj_all_claimed:'true'}});}catch{statusSync={state:'review_required'}}}
+
   // Bound each run. Rotate by minute bucket if many recent sandbox orders exist.
   const offset=candidates.length?Math.floor(Date.now()/300000)*3%candidates.length:0;
   const batch=[...candidates.slice(offset),...candidates.slice(0,offset)].slice(0,3);
@@ -66,11 +91,7 @@ export default async function handler(req,res){
     const after=emailState(s,o,simulation(s,o));checked++;accepted+=Math.max(0,after.accepted.length-before.accepted.length);pending+=policy.auto_emails?after.due.length:0;
    }catch{errors++;}
   }
-  let cjSandbox={state:'skipped'};
-  const eligible=candidates.filter(s=>eligibleAddress(s));
-  const candidate=eligible.length?eligible[Math.floor(Date.now()/300000)%eligible.length]:null;
-  if(candidate){try{cjSandbox=await autoCjSandbox(stripe,candidate,policy,body.jobNonce)}catch{cjSandbox={state:'review_required'}}}
   const recovery=await recoverAbandoned(stripe,policy).catch(()=>({checked:0,sent:0,errors:1}));
-  return res.status(200).json({worker:'sc-sandbox-v1',kind:'orders',checked,accepted,pending,errors,candidates:candidates.length,recovery,cjSandbox});
+  return res.status(200).json({worker:'sc-sandbox-v1',kind:'orders',checked,accepted,pending,errors,candidates:candidates.length,recovery,cjSandbox,statusSync});
  }catch(e){console.warn('Sandbox worker failed',{name:e.name});return res.status(502).json({error:'Worker failed'});}
 }
