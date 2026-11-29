@@ -92,7 +92,7 @@ export async function notify(stripe,s,o,settings=null){
 async function orderDetails(stripe,s,o){
  const lines=await stripe.checkout.sessions.listLineItems(s.id,{limit:100});
  const policy=await businessSettings().catch(()=>null);
- return {...o,registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,o),emails:policy?.auto_emails?emailState(s,o,simulation(s,o)):{...emailState(s,o,simulation(s,o)),enabled:false,due:[]},simulationBlock:policy?(simulationGate(s,o,policy)||(s.metadata?.delivery_check==='hold'?s.metadata.delivery_reason:null)||(s.metadata?.supplier_check_state==='hold'?s.metadata.supplier_check_reason:null)):'Settings unavailable',deliveryCheck:s.metadata?.delivery_check||'not_checked',deliveryReason:s.metadata?.delivery_reason||null,supplierCheck:s.metadata?.supplier_check_state||'not_checked',supplierReason:s.metadata?.supplier_check_reason||null,items:lines.data.map(l=>({name:l.description,quantity:l.quantity,amount:l.amount_total})),confirmation:{subject:'Southern Cart Co. — TEST order '+s.id.slice(-10),body:o.status==='refunded'?'Your sandbox payment was fully refunded. No merchandise will ship.':o.status==='refund_pending'?'Your sandbox refund is pending. Simulated fulfillment is on hold.':'Your sandbox payment was recorded. This is a simulated order; no merchandise will ship.',sent:false}};
+ return {...o,customerAccount:s.metadata?.owner||null,customer:{name:s.collected_information?.shipping_details?.name||s.shipping_details?.name||s.customer_details?.name||'',email:s.customer_details?.email||'',phone:s.customer_details?.phone||'',address:s.collected_information?.shipping_details?.address||s.shipping_details?.address||null},registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,o),emails:policy?.auto_emails?emailState(s,o,simulation(s,o)):{...emailState(s,o,simulation(s,o)),enabled:false,due:[]},simulationBlock:policy?(simulationGate(s,o,policy)||(s.metadata?.delivery_check==='hold'?s.metadata.delivery_reason:null)||(s.metadata?.supplier_check_state==='hold'?s.metadata.supplier_check_reason:null)):'Settings unavailable',deliveryCheck:s.metadata?.delivery_check||'not_checked',deliveryReason:s.metadata?.delivery_reason||null,supplierCheck:s.metadata?.supplier_check_state||'not_checked',supplierReason:s.metadata?.supplier_check_reason||null,items:lines.data.map(l=>({name:l.description,quantity:l.quantity,amount:l.amount_total})),confirmation:{subject:'Southern Cart Co. — TEST order '+s.id.slice(-10),body:o.status==='refunded'?'Your sandbox payment was fully refunded. No merchandise will ship.':o.status==='refund_pending'?'Your sandbox refund is pending. Simulated fulfillment is on hold.':'Your sandbox payment was recorded. This is a simulated order; no merchandise will ship.',sent:false}};
 }
 async function raw(req){
  if(Buffer.isBuffer(req.body))return req.body;
@@ -181,9 +181,12 @@ export default async function handler(req,res){
  if(req.method!=='GET')return res.status(405).json({error:'GET or signed POST required'});
  try{
   const {user}=await requireAdminSession(req);
-  const sessions=await stripe.checkout.sessions.list({limit:40,status:'complete'});
-  const carts=sessions.data.filter(s=>s.livemode===false&&s.metadata?.kind==='cj_cart'&&s.metadata?.owner===user.id).slice(0,10);
+  // Archive the pre-reset sandbox orders from the default dashboard only.
+  const cutoff=1795930851;
+  const archived=req.query?.archive==='1';
+  const sessions=await stripe.checkout.sessions.list({limit:100,status:'complete',created:archived?{lte:cutoff}:{gt:cutoff}});
+  const carts=sessions.data.filter(s=>s.livemode===false&&s.metadata?.kind==='cj_cart'&&s.metadata?.owner===user.id&&s.payment_status==='paid').slice(0,30);
   const orders=await Promise.all(carts.map(async s=>{try{const o=await inspect(stripe,s);return await orderDetails(stripe,s,o)}catch{return {sessionId:s.id,created:s.created,total:s.amount_total,status:'verification_unavailable',registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,{status:'verification_unavailable'})}}}));
-  return res.status(200).json({mode:'sandbox',supplierPaymentsEnabled:false,webhookConfigured:Boolean(process.env.STRIPE_FULFILLMENT_WEBHOOK_SECRET),orders});
+  return res.status(200).json({mode:'sandbox',supplierPaymentsEnabled:false,webhookConfigured:Boolean(process.env.STRIPE_FULFILLMENT_WEBHOOK_SECRET),archived,limited:sessions.has_more||carts.length===30,orders});
  }catch(e){return fail(res,e)}
 }
