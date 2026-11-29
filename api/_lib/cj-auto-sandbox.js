@@ -11,7 +11,7 @@ const safeId=x=>typeof x==='string'&&/^[A-Za-z0-9_-]{1,200}$/.test(x);
 export function autoCjEligible(s,policy){
  return policy?.auto_simulation===true&&s.livemode===false&&s.status==='complete'&&s.payment_status==='paid'&&s.metadata?.kind==='cj_cart'&&s.metadata?.cj_auto_v1==='true'&&eligibleAddress(s);
 }
-export async function autoCjSandbox(stripe,s,policy,nonce,diagnostic=null){
+export async function autoCjSandbox(stripe,s,policy,nonce,diagnostic=null,statusOnly=false){
  if(process.env.VERCEL_ENV!=='preview'||process.env.STRIPE_CHECKOUT_TEST_ENABLED!=='true'||!/^(sk|rk)_test_/.test(process.env.STRIPE_SECRET_KEY||'')||!eligibleAddress(s)||typeof nonce!=='string'||!/^[0-9a-f-]{36}$/i.test(nonce))return {state:'skipped'};
  const hash=createHash('sha256').update(s.id).digest('hex');
  const ledger=async(action,row={},extra={})=>{
@@ -66,17 +66,24 @@ export async function autoCjSandbox(stripe,s,policy,nonce,diagnostic=null){
   }
  }
  // Existing claims, even uncertain ones, can only be reconciled, never resubmitted.
- let synced=0;for(const row of rows)if(await reconcile(row))synced++;
- if(origins(s).length&&origins(s).every(origin=>rows.some(r=>r.origin===origin)))return {state:synced===rows.length?'synced':'review',synced};
- if(!autoCjEligible(s,policy))return {state:'status_only',synced};
+ const allClaimed=origins(s).length>0&&origins(s).every(origin=>rows.some(r=>r.origin===origin));
+ let synced=0;
+ if(statusOnly||allClaimed){
+  for(const row of rows){
+   if(row.state==='verified'&&['DELIVERED','CANCELLED','CLOSED','TRASH'].includes(row.cj_status))continue;
+   if(await reconcile(row))synced++;
+  }
+  return {state:allClaimed?'existing_claims':'status_only',allClaimed,synced};
+ }
+ if(!autoCjEligible(s,policy))return {state:'held',reason:'Automatic submission disabled',allClaimed:false};
  const fresh=await stripe.checkout.sessions.retrieve(s.id);
  const currentPolicy=await businessSettings();
  const o=await inspect(stripe,fresh);
- if(!autoCjEligible(fresh,currentPolicy)||o.status!=='funding_method_required'||!o.paymentVerified||simulationGate(fresh,o,{...currentPolicy,funding_mode:'strict'}))return {state:'held'};
+ if(!autoCjEligible(fresh,currentPolicy)||o.status!=='funding_method_required'||!o.paymentVerified||simulationGate(fresh,o,{...currentPolicy,funding_mode:'strict'}))return {state:'held',reason:simulationGate(fresh,o,{...currentPolicy,funding_mode:'strict'})||o.status||'Payment verification incomplete'};
  const check=await checkSupplier(fresh);
- if(!check.ok)return {state:'held'};
+ if(!check.ok)return {state:'held',reason:String(check.reason||'Supplier verification failed').slice(0,160)};
  const prepared=buildDeliveryPayloads(fresh,check);
- if(!prepared.ok)return {state:'held'};
+ if(!prepared.ok)return {state:'held',reason:String(prepared.reason||'Delivery validation failed').slice(0,160)};
  // Submit at most one new warehouse group per scheduled run.
  const order=prepared.orders.find(p=>!rows.some(row=>row.reference===p.orderNumber));
  if(!order)return {state:rows.every(r=>r.state==='verified')?'verified':'review'};
@@ -85,12 +92,12 @@ export async function autoCjSandbox(stripe,s,policy,nonce,diagnostic=null){
  const verified=await inspect(stripe,final);
  if(!autoCjEligible(final,finalPolicy)||verified.status!=='funding_method_required'||!verified.paymentVerified||simulationGate(final,verified,{...finalPolicy,funding_mode:'strict'}))return {state:'held'};
  const row={reference:order.orderNumber,origin:order.fromCountryCode};
- if(await ledger('claim',row)!==true)return {state:'already_claimed'};
+ if(await ledger('claim',row)!==true)return {state:'already_claimed',reason:'Existing submission claim; reconcile only'};
  try{
   const payload={...order,...fixedRecipient,isSandbox:1,payType:3,remark:'SOUTHERN CART CO. SANDBOX TEST — NO SHIPMENT'};
   const d=await createCjSandboxOrder(payload);
   if(!safeId(d?.orderId)){await ledger('review',row);return {state:'review'};}
   if(await ledger('created',row,{p_id:d.orderId})!==true)return {state:'review'};
-  return {state:await reconcile({...row,state:'created',cj_order_id:d.orderId})?'created_verified':'created'};
- }catch{await ledger('review',row).catch(()=>{});return {state:'review'};}
+  return {state:await reconcile({...row,state:'created',cj_order_id:d.orderId})?'created_verified':'created',allClaimed:origins(s).every(origin=>origin===row.origin||rows.some(r=>r.origin===origin))};
+ }catch(e){await ledger('review',row).catch(()=>{});return {state:'review',reason:e.cjCode?'CJ rejected or could not confirm submission (code '+String(e.cjCode).slice(0,20)+')':'Submission outcome uncertain; reconcile without resubmitting',allClaimed:origins(s).every(origin=>origin===row.origin||rows.some(r=>r.origin===origin))};}
 }
