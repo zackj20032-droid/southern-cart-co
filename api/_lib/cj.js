@@ -75,9 +75,34 @@ export async function simulateCjSandboxStep(orderId,step){
  return jsonFetch(BASE+path,{method:'POST',headers:{'CJ-Access-Token':access,'Content-Type':'application/json'},body:JSON.stringify(body)});
 }
 
-// Confirm only the exact verified CJ sandbox order; no balance-payment endpoint.
+
+// Prepare a single explicitly verified sandbox order for simulated payment.
+// Never call balancePay, payBalance, or createOrder with payType=2.
 export async function confirmCjSandboxOrder(d,reference){
- if(process.env.VERCEL_ENV!=='preview'||process.env.STRIPE_CHECKOUT_TEST_ENABLED!=='true'||!/^(sk|rk)_test_/.test(process.env.STRIPE_SECRET_KEY||'')||![1,'1',true].includes(d?.isSandbox)||d.orderNum!==reference||!/^SC-[0-9a-f]{30}-(CN|US)$/.test(reference)||!['CREATED','IN_CART'].includes(d.orderStatus)||typeof d.orderId!=='string'||!/^[A-Za-z0-9_-]{1,200}$/.test(d.orderId))throw Error('Verified sandbox confirmation required');
- const access=await token();
- return jsonFetch(BASE+'/shopping/order/confirmOrder',{method:'PATCH',headers:{'CJ-Access-Token':access,'Content-Type':'application/json'},body:JSON.stringify({orderId:d.orderId})});
+ const valid=x=>[1,'1',true].includes(x?.isSandbox)&&x.orderNum===reference&&x.orderId===d.orderId&&x.cjOrderCode===d.cjOrderCode;
+ if(process.env.VERCEL_ENV!=='preview'||process.env.STRIPE_CHECKOUT_TEST_ENABLED!=='true'||!/^(sk|rk)_test_/.test(process.env.STRIPE_SECRET_KEY||'')||!/^SC-[0-9a-f]{30}-(CN|US)$/.test(reference)||!valid(d)||!['CREATED','IN_CART'].includes(d.orderStatus)||!/^SD[0-9]{8,40}$/.test(d.cjOrderCode||'')||!/^[A-Za-z0-9_-]{1,200}$/.test(d.orderId||''))throw Error('Verified sandbox confirmation required');
+ const access=await token(),headers={'CJ-Access-Token':access,'Content-Type':'application/json'};
+ const post=(path,body)=>jsonFetch(BASE+path,{method:'POST',headers,body:JSON.stringify(body)});
+ const read=async()=>{const x=await cj('/shopping/order/getOrderDetail',{orderId:d.orderId});if(!valid(x))throw Error('Sandbox order identity changed');return x;};
+ const blocked=(phase,data)=>{const reasons=Array.isArray(data?.interceptOrders)?data.interceptOrders.flatMap(x=>Array.isArray(x.interceptReason)?x.interceptReason.map(r=>Number(r.interceptReasonCode)).filter(Number.isSafeInteger):[]):[];throw Object.assign(Error('CJ '+phase+' blocked'+(reasons.length?' (reason codes '+reasons.slice(0,8).join(', ')+')':'')+'.'),{cjPhase:phase,cjReasons:reasons.slice(0,8)});};
+ let current=await read();
+ if(current.orderStatus==='CREATED'){
+  const added=await post('/shopping/order/addCart',{cjOrderIdList:[d.cjOrderCode]});
+  current=await read();
+  if(!['IN_CART','UNPAID'].includes(current.orderStatus))blocked('add to cart',added);
+ }
+ if(current.orderStatus==='UNPAID')return {status:'UNPAID'};
+ if(current.orderStatus!=='IN_CART')throw Error('CJ cart status not verified');
+ const result=await post('/shopping/order/addCartConfirm',{cjOrderIdList:[d.cjOrderCode]});
+ current=await read();
+ if(current.orderStatus==='UNPAID')return {status:'UNPAID'};
+ if(result?.result!==0||result?.submitSuccess!==true||result?.interceptOrders?.length||result?.unMatchOrderCodes?.length||result?.unMatchProductCodes?.length)blocked('cart confirmation',result);
+ const parent=result.shipmentsId;
+ if(typeof parent!=='string'||!/^CJ[0-9]{8,40}$/.test(parent)||current.cjOrderId!==parent)throw Object.assign(Error('CJ did not verify a payment preparation reference for this sandbox order.'),{cjPhase:'parent verification'});
+ // Generate payment information only, never deduct balance or initiate a real payment.
+ const prepared=await post('/shopping/order/saveGenerateParentOrder',{shipmentOrderId:parent});
+ if(prepared?.result!==0||prepared?.submitSuccess!==true||prepared?.interceptOrders?.length||prepared?.unMatchOrderCodes?.length||prepared?.unMatchProductCodes?.length)blocked('payment preparation',prepared);
+ current=await read();
+ if(current.orderStatus!=='UNPAID')throw Object.assign(Error('CJ payment preparation is not yet confirmed.'),{cjPhase:'payment preparation'});
+ return {status:'UNPAID'};
 }
