@@ -1,5 +1,5 @@
 import Stripe from 'stripe';
-import {timingSafeEqual} from 'node:crypto';
+import {timingSafeEqual,createHash} from 'node:crypto';
 import {cj,parseVariants,freight,money} from './_lib/cj.js';
 import {inspect,reconcile,startSimulation,notify,simulation} from './fulfillment-test.js';
 import {businessSettings} from './_lib/business-settings.js';
@@ -48,6 +48,13 @@ export default async function handler(req,res){
   const stripe=new Stripe(process.env.STRIPE_SECRET_KEY,{apiVersion:'2026-03-25.dahlia',maxNetworkRetries:1,timeout:10000});
   const page=await stripe.checkout.sessions.list({limit:50,status:'complete',created:{gte:Math.floor(Date.now()/1000)-7*86400}});
   const candidates=page.data.filter(s=>s.livemode===false&&s.metadata?.kind==='cj_cart'&&s.metadata?.auto_email_v1==='true'&&s.payment_status==='paid');
+  if(typeof body.diagnostic==='string'){
+   if(!/^SC-[0-9a-f]{30}-(CN|US)$/.test(body.diagnostic))return res.status(400).json({error:'Invalid diagnostic reference'});
+   const candidate=candidates.find(s=>eligibleAddress(s)&&body.diagnostic.startsWith('SC-'+createHash('sha256').update(s.id).digest('hex').slice(0,30)+'-'));
+   const result=candidate?await autoCjSandbox(stripe,candidate,policy,body.jobNonce,body.diagnostic):{state:'diagnostic_missing'};
+   console.info('CJ diagnostic outcome',result);
+   return res.status(200).json({worker:'sc-sandbox-v1',kind:'orders',checked:candidate?1:0,accepted:0,pending:0,errors:result.state==='diagnostic_blocked'?1:0,candidates:candidates.length,cjSandbox:result});
+  }
   let checked=0,accepted=0,pending=0,errors=0;
   // Bound each run. Rotate by minute bucket if many recent sandbox orders exist.
   const offset=candidates.length?Math.floor(Date.now()/300000)*3%candidates.length:0;
