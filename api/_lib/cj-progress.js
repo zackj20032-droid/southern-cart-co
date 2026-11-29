@@ -22,7 +22,7 @@ export async function saveSnapshot(stripe,s,origin,data){
 export function cjProgress(s){
  if(!eligibleAddress(s))return null;
  const groups=origins(s).map(origin=>{
-  try{const v=JSON.parse(s.metadata?.['cj_status_'+origin]||'null');if(v&&[...statuses,'UNKNOWN'].includes(v.status)&&Number.isSafeInteger(v.checkedAt))return {origin,status:v.status,block:s.metadata?.['cj_block_'+origin]||null,tracking:typeof v.tracking==='string'&&/^[A-Za-z0-9_-]{1,64}$/.test(v.tracking)?v.tracking:null,checkedAt:v.checkedAt,stale:Date.now()/1000-v.checkedAt>1200};}catch{}
+  try{const v=JSON.parse(s.metadata?.['cj_status_'+origin]||'null');if(v&&[...statuses,'UNKNOWN'].includes(v.status)&&Number.isSafeInteger(v.checkedAt))return {origin,status:v.status,block:s.metadata?.['cj_block_'+origin]||null,tracking:typeof v.tracking==='string'&&/^[A-Za-z0-9_-]{1,64}$/.test(v.tracking)?v.tracking:null,checkedAt:v.checkedAt,stale:!['DELIVERED','CANCELLED','CLOSED','TRASH'].includes(v.status)&&Date.now()/1000-v.checkedAt>1200};}catch{}
   return {origin,status:'AWAITING_VERIFICATION',tracking:null,checkedAt:null,stale:true};
  });
  let stage='awaiting',attention=groups.some(g=>g.block||g.stale||['CANCELLED','CLOSED','TRASH','UNKNOWN'].includes(g.status));
