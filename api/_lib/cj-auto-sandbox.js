@@ -55,10 +55,12 @@ export async function autoCjSandbox(stripe,s,policy,nonce,diagnostic=null){
     await simulateCjSandboxStep(code,phase);
    }
    ({d,snap}=await read());await save();
+   if(phase==='confirm'&&snap.status==='UNPAID')await stripe.checkout.sessions.update(s.id,{metadata:{['cj_block_'+row.origin]:''}});
    console.info('CJ diagnostic result',{phase,supplierStatus:snap.status,trackingPresent:Boolean(snap.tracking)});
    return {state:'diagnostic_verified',phase,supplierStatus:snap.status,trackingPresent:Boolean(snap.tracking)};
   }catch(e){
    await reconcile(row);
+   if(e.cjReasons?.includes(2))await stripe.checkout.sessions.update(s.id,{metadata:{['cj_block_'+row.origin]:'Supplier inventory insufficient (CJ reason 2). Order held; do not pay or resubmit.'}});
    const result={state:'diagnostic_blocked',phase:e.cjPhase||phase,code:e.cjCode||null,reasons:e.cjReasons||[]};
    console.warn('CJ diagnostic blocked',result);return result;
   }
