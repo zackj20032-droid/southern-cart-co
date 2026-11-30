@@ -39,10 +39,28 @@ export default async function handler(req,res){
    if(confirm!==true||!testRecipient||!['confirm','pay','processing','tracking','shipped','delivered'].includes(step))return res.status(400).json({error:'Confirmed designated sandbox test required'});
    const o=await inspect(stripe,s);if(o.status!=='funding_method_required'||!o.paymentVerified)return res.status(409).json({error:'Sandbox order is on payment or fulfillment hold'});
    const row=(await list()).find(r=>r.reference===reference&&safeId(r.cj_order_id));if(!row)return res.status(404).json({error:'CJ sandbox order not found'});
-   const d=await readVerifiedCjOrder(s,row);if(!snapshot(s,d,row))return res.status(409).json({error:'CJ sandbox identity could not be verified'});
+   const latest=await stripe.checkout.sessions.retrieve(s.id);
+   const holdKey='cj_step_hold_'+row.origin;
+   let hold=null;
+   try{hold=JSON.parse(latest.metadata?.[holdKey]||'null')}catch{return res.status(409).json({error:'Supplier hold metadata invalid; manual review required'});}
+   if(hold&&hold.phase!=='read')return res.status(409).json({error:'Previous supplier mutation requires manual review. Reconcile only; do not repeat payment or status change.'});
+   const verifiedPayment=await inspect(stripe,latest);
+   if(verifiedPayment.status!=='funding_method_required'||!verifiedPayment.paymentVerified)return res.status(409).json({error:'Order no longer eligible for supplier mutation'});
+   const d=await readVerifiedCjOrder(latest,row);if(!snapshot(latest,d,row))return res.status(409).json({error:'CJ sandbox identity could not be verified'});
+   const markHold=async()=>stripe.checkout.sessions.update(s.id,{metadata:{[holdKey]:JSON.stringify({phase:step,state:'mutation_uncertain',at:Math.floor(Date.now()/1000)})}});
+   const clearHold=async()=>{
+    const fresh=await readVerifiedCjOrder(latest,row);
+    const result=snapshot(latest,fresh,row);
+    const expected={confirm:['UNPAID'],pay:['PENDING','PROCESSING','UNSHIPPED','SHIPPED','DELIVERED'],processing:['PROCESSING'],shipped:['SHIPPED','DELIVERED'],delivered:['DELIVERED']};
+    if(!result||(step==='tracking'?!result.tracking:!expected[step]?.includes(result.status)))return false;
+    await record(row.reference,{state:'verified',cj_status:result.status});
+    await saveSnapshot(stripe,latest,row.origin,result);
+    await stripe.checkout.sessions.update(s.id,{metadata:{[holdKey]:''}});
+    return true;
+   };
    if(step==='confirm'){
     if(!['CREATED','IN_CART'].includes(d.orderStatus))return res.status(409).json({error:'CJ order is already past confirmation. Refresh order status.'});
-    try{await confirmCjSandboxOrder(d,row.reference);await stripe.checkout.sessions.update(s.id,{metadata:{['cj_block_'+row.origin]:''}});}catch(e){await reconcile(row);if(e.cjReasons?.includes(2))await stripe.checkout.sessions.update(s.id,{metadata:{['cj_block_'+row.origin]:'Supplier inventory insufficient (CJ reason 2). Order held; do not pay or resubmit.'}});return res.status(409).json({error:'CJ sandbox '+(e.cjPhase||'confirmation')+' rejected'+(e.cjCode?' (code '+e.cjCode+')':'')+(e.cjReasons?.length?' — supplier reason codes '+e.cjReasons.join(', '):'')+'. No real payment was initiated. Refresh status before retrying.'});}
+    try{await markHold();await confirmCjSandboxOrder(d,row.reference);if(!await clearHold())throw Error('Confirmation outcome uncertain');await stripe.checkout.sessions.update(s.id,{metadata:{['cj_block_'+row.origin]:''}});}catch(e){await reconcile(row);if(e.cjReasons?.includes(2))await stripe.checkout.sessions.update(s.id,{metadata:{['cj_block_'+row.origin]:'Supplier inventory insufficient (CJ reason 2). Order held; do not pay or resubmit.'}});return res.status(409).json({error:'CJ sandbox '+(e.cjPhase||'confirmation')+' rejected'+(e.cjCode?' (code '+e.cjCode+')':'')+(e.cjReasons?.length?' — supplier reason codes '+e.cjReasons.join(', '):'')+'. No real payment was initiated. Refresh status before retrying.'});}
     await reconcile(row);
     return res.json({testRecipient,rows:(await list()).map(publicRow),progress:cjProgress(await stripe.checkout.sessions.retrieve(s.id)),realOrdersEnabled:false});
    }
@@ -53,7 +71,7 @@ export default async function handler(req,res){
    // CJ distinguishes the internal order ID from its sandbox sub-order code.
    const code=typeof d.cjOrderCode==='string'&&/^SD[0-9]{8,40}$/.test(d.cjOrderCode)?d.cjOrderCode:null;
    if(!code)return res.status(409).json({error:'CJ has not returned a valid sandbox sub-order code for this order. Refresh the status; do not create another order.'});
-   try{await simulateCjSandboxStep(code,step);}
+   try{await markHold();await simulateCjSandboxStep(code,step);if(!await clearHold())throw Error('Supplier mutation outcome uncertain');}
    catch(e){return res.status(409).json({error:e.cjCode==='803'?'CJ could not find the verified sandbox sub-order (803). No new order or payment was created.':e.cjCode==='812'?'CJ rejected simulated payment in the current order state (812). Refresh the confirmed order status before retrying.':e.cjCode==='816'?'CJ rejected the transition from '+current.status+' for '+step+' (816). Do not repeat this step; refresh the supplier status.':e.cjCode==='819'?'CJ requires a paid, open sandbox order before setting tracking (819).':e.cjCode?'CJ rejected this sandbox step (code '+e.cjCode+'). Refresh status before retrying.':'CJ sandbox step unavailable. Refresh status before retrying.'});}
    await reconcile(row);
    return res.json({testRecipient,rows:(await list()).map(publicRow),progress:cjProgress(await stripe.checkout.sessions.retrieve(s.id)),realOrdersEnabled:false});
