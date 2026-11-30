@@ -1,5 +1,5 @@
 import Stripe from 'stripe';
-import {createHash} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {requireAdminSession} from './admin.js';
 import {inspect} from '../fulfillment-test.js';
 import {checkSupplier} from './supplier-guard.js';
@@ -47,7 +47,12 @@ export default async function handler(req,res){
    const verifiedPayment=await inspect(stripe,latest);
    if(verifiedPayment.status!=='funding_method_required'||!verifiedPayment.paymentVerified)return res.status(409).json({error:'Order no longer eligible for supplier mutation'});
    const d=await readVerifiedCjOrder(latest,row);if(!snapshot(latest,d,row))return res.status(409).json({error:'CJ sandbox identity could not be verified'});
-   const markHold=async()=>stripe.checkout.sessions.update(s.id,{metadata:{[holdKey]:JSON.stringify({phase:step,state:'mutation_uncertain',at:Math.floor(Date.now()/1000)})}});
+   const token=randomUUID();
+   const markHold=async()=>{
+    const {data,error}=await client.from('sandbox_cj_order_attempts').update({mutation_token:token,mutation_phase:step}).eq('reference',row.reference).eq('owner',user.id).eq('session_hash',sessionHash).is('mutation_token',null).select('reference').maybeSingle();
+    if(error||!data)throw Error('Supplier mutation already locked or unavailable');
+    await stripe.checkout.sessions.update(s.id,{metadata:{[holdKey]:JSON.stringify({phase:step,state:'mutation_uncertain',at:Math.floor(Date.now()/1000)})}});
+   };
    const clearHold=async()=>{
     const fresh=await readVerifiedCjOrder(latest,row);
     const result=snapshot(latest,fresh,row);
@@ -56,6 +61,8 @@ export default async function handler(req,res){
     await record(row.reference,{state:'verified',cj_status:result.status});
     await saveSnapshot(stripe,latest,row.origin,result);
     await stripe.checkout.sessions.update(s.id,{metadata:{[holdKey]:''}});
+    const {data,error}=await client.from('sandbox_cj_order_attempts').update({mutation_token:null,mutation_phase:null}).eq('reference',row.reference).eq('mutation_token',token).select('reference').maybeSingle();
+    if(error||!data)throw Error('Supplier lock release failed');
     return true;
    };
    if(step==='confirm'){
