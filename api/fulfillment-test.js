@@ -95,13 +95,15 @@ async function orderDetails(stripe,s,o){
  const policy=await businessSettings().catch(()=>null);
  return {...o,cjProgress:cjProgress(s),cjQueue:{state:s.metadata?.cj_queue_state||null,reason:s.metadata?.cj_queue_reason||null},customerAccount:s.metadata?.owner||null,customer:{name:s.collected_information?.shipping_details?.name||s.shipping_details?.name||s.customer_details?.name||'',email:s.customer_details?.email||'',phone:s.customer_details?.phone||'',address:s.collected_information?.shipping_details?.address||s.shipping_details?.address||null},registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,o),emails:policy?.auto_emails?emailState(s,o,simulation(s,o)):{...emailState(s,o,simulation(s,o)),enabled:false,due:[]},simulationBlock:policy?(simulationGate(s,o,policy)||(s.metadata?.delivery_check==='hold'?s.metadata.delivery_reason:null)||(s.metadata?.supplier_check_state==='hold'?s.metadata.supplier_check_reason:null)):'Settings unavailable',deliveryCheck:s.metadata?.delivery_check||'not_checked',deliveryReason:s.metadata?.delivery_reason||null,supplierCheck:s.metadata?.supplier_check_state||'not_checked',supplierReason:s.metadata?.supplier_check_reason||null,items:lines.data.map(l=>({name:l.description,quantity:l.quantity,amount:l.amount_total})),confirmation:{subject:'Southern Cart Co. — TEST order '+s.id.slice(-10),body:o.status==='refunded'?'Your sandbox payment was fully refunded. No merchandise will ship.':o.status==='refund_pending'?'Your sandbox refund is pending. Simulated fulfillment is on hold.':'Your sandbox payment was recorded. This is a simulated order; no merchandise will ship.',sent:false}};
 }
+// Read the incoming stream before touching Vercel's lazy JSON body getter.
 async function raw(req){
- if(Buffer.isBuffer(req.body))return req.body;
- if(typeof req.body==='string')return Buffer.from(req.body);
- if(req.body!==undefined&&req.body!==null)throw Error('Raw webhook bytes required');
  const chunks=[];let size=0;
- for await(const chunk of req){const b=Buffer.from(chunk);size+=b.length;if(size>1024*1024)throw Error('Body too large');chunks.push(b)}
- return Buffer.concat(chunks);
+ for await(const chunk of req){
+  const b=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);
+  size+=b.length;if(size>1024*1024)throw Error('Body too large');chunks.push(b);
+ }
+ if(size===0)throw Error('Raw webhook bytes unavailable');
+ return Buffer.concat(chunks,size);
 }
 export default async function handler(req,res){
  res.setHeader('Cache-Control','no-store');
@@ -180,7 +182,15 @@ export default async function handler(req,res){
   const secret=process.env.STRIPE_FULFILLMENT_WEBHOOK_SECRET;
   if(!secret)return res.status(503).json({error:'Sandbox webhook not configured'});
   let event;
-  try{event=stripe.webhooks.constructEvent(await raw(req),req.headers['stripe-signature'],secret)}catch{return res.status(400).json({error:'Invalid webhook signature'})}
+  const signature=req.headers['stripe-signature'];
+  if(typeof signature!=='string'||!signature)return res.status(400).json({error:'Missing webhook signature'});
+  let payload;
+  try{payload=await raw(req)}catch{console.warn('Stripe webhook raw body unavailable');return res.status(400).json({error:'Raw webhook body unavailable'})}
+  try{event=stripe.webhooks.constructEvent(payload,signature,secret.trim())}catch(e){
+   const reason=String(e.message||'').includes('Timestamp outside')?'timestamp_outside_tolerance':'signature_mismatch';
+   console.warn('Stripe webhook verification rejected',{reason,bytes:payload.length});
+   return res.status(400).json({error:'Invalid webhook signature'});
+  }
   if(event.livemode!==false)return res.status(400).json({error:'Live events prohibited'});
   if(!['checkout.session.completed','checkout.session.async_payment_succeeded'].includes(event.type))return res.status(200).json({received:true});
   try{
