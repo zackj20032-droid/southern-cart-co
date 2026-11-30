@@ -8,7 +8,7 @@ create table if not exists sc_live.checkout_attempts (
  id uuid primary key default gen_random_uuid(),
  customer_id uuid not null references auth.users(id),
  request_key uuid not null,
- stripe_session_id text unique check (stripe_session_id like 'cs_live_%'),
+ stripe_session_id text unique check (stripe_session_id ~ '^cs_live_[A-Za-z0-9]+$'),
  currency text not null default 'usd' check(currency='usd'),
  quote jsonb not null check(jsonb_typeof(quote)='object'),
  status text not null default 'pending' check(status in ('pending','open','paid','expired','review')),
@@ -25,7 +25,7 @@ create table if not exists sc_live.payment_events (
 create table if not exists sc_live.order_payment_links (
  order_id uuid primary key references public.orders(id),
  checkout_id uuid not null unique references sc_live.checkout_attempts(id),
- stripe_session_id text not null unique check(stripe_session_id like 'cs_live_%'),
+ stripe_session_id text not null unique check(stripe_session_id ~ '^cs_live_[A-Za-z0-9]+$'),
  stripe_payment_intent text not null unique,
  shipping_address jsonb not null,
  customer_email text not null,
