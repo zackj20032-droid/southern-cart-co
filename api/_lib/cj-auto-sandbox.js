@@ -1,4 +1,4 @@
-import {createHash} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {eligibleAddress,fixedRecipient,snapshot,readVerifiedCjOrder,saveSnapshot,origins} from './cj-progress.js';
 import {inspect} from '../fulfillment-test.js';
 import {checkSupplier} from './supplier-guard.js';
@@ -35,7 +35,7 @@ export async function autoCjSandbox(stripe,s,policy,nonce,diagnostic=null,status
   const fresh=await stripe.checkout.sessions.retrieve(s.id);
   const o=await inspect(stripe,fresh);
   if(!autoCjEligible(fresh,await businessSettings())||o.status!=='funding_method_required'||!o.paymentVerified||simulationGate(fresh,o,{...policy,funding_mode:'strict'},true))return {state:'diagnostic_held'};
-  let phase='read',mutationStarted=false;
+  let phase='read',mutationStarted=false;const token=randomUUID();
   if(!diagnostic||s.created<=1795930851)return {state:'diagnostic_held'};
   try{
    const read=async()=>{const d=await readVerifiedCjOrder(fresh,row);const snap=snapshot(fresh,d,row);if(!snap)throw Error('CJ identity verification failed');return {d,snap};};
@@ -45,11 +45,12 @@ export async function autoCjSandbox(stripe,s,policy,nonce,diagnostic=null,status
    if(previous&&previous.phase!=='read')return {state:'diagnostic_held',reason:'Previous mutation needs manual review'};
    // A prior read-only failure cannot have initiated payment or confirmation.
    if(previous?.phase==='read')await stripe.checkout.sessions.update(s.id,{metadata:{['cj_step_hold_'+row.origin]:''}});
+   const claim=async()=>await ledger('mutation_claim',row,{p_id:token,p_status:phase})===true;
    phase='preflight';
    // No redundant ledger write before mutation: exact fresh CJ identity and payment already verified.
    
    // Each explicitly queued diagnostic performs a single state-dependent step, never retries blindly.
-   if(['CREATED','IN_CART'].includes(snap.status)){phase='confirm';mutationStarted=true;await confirmCjSandboxOrder(d,row.reference);}
+   if(['CREATED','IN_CART'].includes(snap.status)){phase='confirm';if(!await claim())return {state:'diagnostic_held',reason:'Supplier mutation locked'};mutationStarted=true;await confirmCjSandboxOrder(d,row.reference);}
    else{
     const code=d.cjOrderCode;
     if(!/^SD[0-9]{8,40}$/.test(code||''))return {state:'diagnostic_no_suborder'};
@@ -59,9 +60,12 @@ export async function autoCjSandbox(stripe,s,policy,nonce,diagnostic=null,status
     else if(snap.status==='PROCESSING')phase='shipped';
     else if(snap.status==='SHIPPED')phase='delivered';
     else return {state:'diagnostic_no_action',supplierStatus:snap.status};
-    mutationStarted=true;await simulateCjSandboxStep(code,phase);
+    if(!await claim())return {state:'diagnostic_held',reason:'Supplier mutation locked'};mutationStarted=true;await simulateCjSandboxStep(code,phase);
    }
    ({d,snap}=await read());await save();
+   const expected={confirm:['UNPAID'],pay:['PENDING','PROCESSING','UNSHIPPED','SHIPPED','DELIVERED'],processing:['PROCESSING'],shipped:['SHIPPED','DELIVERED'],delivered:['DELIVERED']};
+   if(phase==='tracking'?!snap.tracking:!expected[phase]?.includes(snap.status))throw Error('Supplier mutation outcome uncertain');
+   if(await ledger('mutation_release',row,{p_id:token})!==true)throw Error('Supplier lock release failed');
    if(phase==='confirm'&&snap.status==='UNPAID')await stripe.checkout.sessions.update(s.id,{metadata:{['cj_block_'+row.origin]:''}});
    console.info('CJ diagnostic result',{phase,supplierStatus:snap.status,trackingPresent:Boolean(snap.tracking)});
    return {state:'diagnostic_verified',phase,supplierStatus:snap.status,trackingPresent:Boolean(snap.tracking)};
