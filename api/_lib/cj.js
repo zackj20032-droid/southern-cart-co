@@ -44,9 +44,10 @@ export function parseVariants(data){
  const arr=Array.isArray(data)?data:Array.isArray(data?.list)?data.list:Array.isArray(data?.variants)?data.variants:[];
  return arr.filter(v=>v&&typeof v==='object').map(v=>({vid:String(v.vid||v.id||''),sku:String(v.variantSku||''),label:String(v.variantKey||v.variantNameEn||v.variantSku||'Variant'),image:v.variantImage||'',cost:price(v.variantSellPrice),weight:Number(v.variantWeight)||null})).filter(v=>v.vid&&v.cost!==null);
 }
-export async function freight(items,zip,origin){
+export async function freight(items,zip,origin,destination='US'){
+ if(!['CN','US'].includes(origin)||!(/^[A-Z]{2}$/).test(destination)||typeof zip!=='string'||!zip.trim()||zip.length>16||!Array.isArray(items)||!items.length||items.some(x=>!x.vid||!Number.isSafeInteger(x.qty)||x.qty<1))throw Error('Invalid freight request');
  const data=await cj('/logistic/freightCalculate',null,{
-  startCountryCode:origin,endCountryCode:'US',zip,
+  startCountryCode:origin,endCountryCode:destination,zip,
   products:items.map(x=>({vid:x.vid,quantity:x.qty}))
  });
  if(!Array.isArray(data))throw Error('CJ did not return shipping methods');
