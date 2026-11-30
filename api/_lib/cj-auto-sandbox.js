@@ -34,13 +34,15 @@ export async function autoCjSandbox(stripe,s,policy,nonce,diagnostic=null,status
   if(!row||row.reference!=='SC-'+hash.slice(0,30)+'-'+row.origin)return {state:'diagnostic_no_verified_order'};
   const fresh=await stripe.checkout.sessions.retrieve(s.id);
   const o=await inspect(stripe,fresh);
-  if(!eligibleAddress(fresh)||o.status!=='funding_method_required'||!o.paymentVerified||simulationGate(fresh,o,{...policy,funding_mode:'strict'},true))return {state:'diagnostic_held'};
+  if(!autoCjEligible(fresh,await businessSettings())||o.status!=='funding_method_required'||!o.paymentVerified||simulationGate(fresh,o,{...policy,funding_mode:'strict'},true))return {state:'diagnostic_held'};
   let phase='read';
+  if(!diagnostic||s.created<=1795930851)return {state:'diagnostic_held'};
   try{
    const read=async()=>{const d=await readVerifiedCjOrder(fresh,row);const snap=snapshot(fresh,d,row);if(!snap)throw Error('CJ identity verification failed');return {d,snap};};
    let {d,snap}=await read();
    const save=async()=>{await ledger('verified',row,{p_id:row.cj_order_id||d.orderId,p_status:snap.status});await saveSnapshot(stripe,fresh,row.origin,snap);};
    await save();
+   if(fresh.metadata?.['cj_step_hold_'+row.origin])return {state:'diagnostic_held',reason:'Previous step needs manual review'};
    // Each explicitly queued diagnostic performs a single state-dependent step, never retries blindly.
    if(['CREATED','IN_CART'].includes(snap.status)){phase='confirm';await confirmCjSandboxOrder(d,row.reference);}
    else{
@@ -62,6 +64,7 @@ export async function autoCjSandbox(stripe,s,policy,nonce,diagnostic=null,status
    await reconcile(row);
    if(e.cjReasons?.includes(2))await stripe.checkout.sessions.update(s.id,{metadata:{['cj_block_'+row.origin]:'Supplier inventory insufficient (CJ reason 2). Order held; do not pay or resubmit.'}});
    const result={state:'diagnostic_blocked',phase:e.cjPhase||phase,code:e.cjCode||null,reasons:e.cjReasons||[]};
+   await stripe.checkout.sessions.update(s.id,{metadata:{['cj_step_hold_'+row.origin]:JSON.stringify(result)}}).catch(()=>{});
    console.warn('CJ diagnostic blocked',result);return result;
   }
  }
