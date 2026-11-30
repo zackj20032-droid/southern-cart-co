@@ -4,7 +4,7 @@ const groups=[
  {label:'Overview',icon:LayoutDashboard,items:[['overview','Business overview','Quick stats and shortcuts']]},
  {label:'Catalog & inventory',icon:Boxes,items:[['inventory','Product inventory','Manage published products and drafts'],['supplier','CJ product finder','Search and import supplier products'],['monitor','Inventory & pricing monitor','Verified CJ stock and cost changes',true]]},
  {label:'Orders & fulfillment',icon:Truck,items:[['fulfillment','Order control center','Payments, fulfillment, refunds and tracking',true]]},
- {label:'Finance',icon:BarChart3,items:[['finance','Revenue & taxes','Revenue, fees, reserves and tax estimates']]},
+ {label:'Finance',icon:BarChart3,items:[['finance','Revenue & taxes','Revenue, fees, reserves and tax estimates'],['wallet','CJ Wallet & funding','Read-only supplier balance and sandbox funding',true]]},
  {label:'Marketing',icon:Tag,items:[['promotions','Discount codes','Create and manage promotional codes',true]]},
  {label:'Customer support',icon:Ticket,items:[['support','Support tickets','Manage customer requests']]},
  {label:'Business settings',icon:Settings,items:[['settings','Automation & controls','Funding, notifications, pricing and audit history',true]]}
