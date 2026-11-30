@@ -35,16 +35,21 @@ export async function autoCjSandbox(stripe,s,policy,nonce,diagnostic=null,status
   const fresh=await stripe.checkout.sessions.retrieve(s.id);
   const o=await inspect(stripe,fresh);
   if(!autoCjEligible(fresh,await businessSettings())||o.status!=='funding_method_required'||!o.paymentVerified||simulationGate(fresh,o,{...policy,funding_mode:'strict'},true))return {state:'diagnostic_held'};
-  let phase='read';
+  let phase='read',mutationStarted=false;
   if(!diagnostic||s.created<=1795930851)return {state:'diagnostic_held'};
   try{
    const read=async()=>{const d=await readVerifiedCjOrder(fresh,row);const snap=snapshot(fresh,d,row);if(!snap)throw Error('CJ identity verification failed');return {d,snap};};
    let {d,snap}=await read();
-   const save=async()=>{await ledger('verified',row,{p_id:row.cj_order_id||d.orderId,p_status:snap.status});await saveSnapshot(stripe,fresh,row.origin,snap);};
-   await save();
-   if(fresh.metadata?.['cj_step_hold_'+row.origin])return {state:'diagnostic_held',reason:'Previous step needs manual review'};
+   const save=async()=>{if(await ledger('verified',row,{p_id:row.cj_order_id||d.orderId,p_status:snap.status})!==true)throw Error('Ledger rejected verified result');await saveSnapshot(stripe,fresh,row.origin,snap);};
+   let previous=null;try{previous=JSON.parse(fresh.metadata?.['cj_step_hold_'+row.origin]||'null')}catch{}
+   if(previous&&previous.phase!=='read')return {state:'diagnostic_held',reason:'Previous mutation needs manual review'};
+   // A prior read-only failure cannot have initiated payment or confirmation.
+   if(previous?.phase==='read')await stripe.checkout.sessions.update(s.id,{metadata:{['cj_step_hold_'+row.origin]:''}});
+   phase='preflight';
+   // No redundant ledger write before mutation: exact fresh CJ identity and payment already verified.
+   
    // Each explicitly queued diagnostic performs a single state-dependent step, never retries blindly.
-   if(['CREATED','IN_CART'].includes(snap.status)){phase='confirm';await confirmCjSandboxOrder(d,row.reference);}
+   if(['CREATED','IN_CART'].includes(snap.status)){phase='confirm';mutationStarted=true;await confirmCjSandboxOrder(d,row.reference);}
    else{
     const code=d.cjOrderCode;
     if(!/^SD[0-9]{8,40}$/.test(code||''))return {state:'diagnostic_no_suborder'};
@@ -54,7 +59,7 @@ export async function autoCjSandbox(stripe,s,policy,nonce,diagnostic=null,status
     else if(snap.status==='PROCESSING')phase='shipped';
     else if(snap.status==='SHIPPED')phase='delivered';
     else return {state:'diagnostic_no_action',supplierStatus:snap.status};
-    await simulateCjSandboxStep(code,phase);
+    mutationStarted=true;await simulateCjSandboxStep(code,phase);
    }
    ({d,snap}=await read());await save();
    if(phase==='confirm'&&snap.status==='UNPAID')await stripe.checkout.sessions.update(s.id,{metadata:{['cj_block_'+row.origin]:''}});
@@ -63,8 +68,9 @@ export async function autoCjSandbox(stripe,s,policy,nonce,diagnostic=null,status
   }catch(e){
    await reconcile(row);
    if(e.cjReasons?.includes(2))await stripe.checkout.sessions.update(s.id,{metadata:{['cj_block_'+row.origin]:'Supplier inventory insufficient (CJ reason 2). Order held; do not pay or resubmit.'}});
-   const result={state:'diagnostic_blocked',phase:e.cjPhase||phase,code:e.cjCode||null,reasons:e.cjReasons||[]};
-   await stripe.checkout.sessions.update(s.id,{metadata:{['cj_step_hold_'+row.origin]:JSON.stringify(result)}}).catch(()=>{});
+   const result={state:mutationStarted?'diagnostic_blocked':'read_retry',phase:mutationStarted?(e.cjPhase||phase):'read',code:e.cjCode||null,reasons:e.cjReasons||[],errorType:String(e.name||'Error').slice(0,60)};
+   if(mutationStarted)await stripe.checkout.sessions.update(s.id,{metadata:{['cj_step_hold_'+row.origin]:JSON.stringify(result)}}).catch(()=>{});
+   else await stripe.checkout.sessions.update(s.id,{metadata:{['cj_step_hold_'+row.origin]:JSON.stringify(result)}}).catch(()=>{});
    console.warn('CJ diagnostic blocked',result);return result;
   }
  }
