@@ -78,7 +78,7 @@ export default async function handler(req,res){
   }
   // Advance one verified, recent sandbox group per cycle, never a live CJ order.
   const advances=eligible.filter(s=>s.created>1795930851&&autoCjEligible(s,policy)&&s.id!==candidate?.id&&s.metadata?.cj_all_claimed==='true').flatMap(s=>origins(s).map(origin=>({s,origin}))).filter(({s,origin})=>{
-   if(s.metadata?.['cj_step_hold_'+origin])return false;
+   if(s.metadata?.['cj_step_hold_'+origin]){try{if(JSON.parse(s.metadata['cj_step_hold_'+origin]).phase!=='read')return false}catch{return false}}
    try{const v=JSON.parse(s.metadata?.['cj_status_'+origin]||'null');return ['CREATED','IN_CART','UNPAID','PENDING','PROCESSING','SHIPPED'].includes(v?.status)}catch{return false}
   });
   let lifecycle={state:'skipped'};
