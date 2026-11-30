@@ -1,3 +1,7 @@
+import Stripe from 'stripe';
+import {cj} from './_lib/cj.js';
+import {quotedCost} from './_lib/business-settings.js';
+import {origins,eligibleAddress} from './_lib/cj-progress.js';
 import cjSandbox from './_lib/cj-sandbox-handler.js';
 import promotions from './_lib/promotions-handler.js';
 import customerOrders from './_lib/customer-orders-handler.js';
@@ -11,7 +15,21 @@ export default async function handler(req,res){
  if(req.query?.view==='promotions')return promotions(req,res);
  if(req.query?.view==='my-orders')return customerOrders(req,res);
  try{
-  const {client}=await requireAdminSession(req);
+  const {client,user}=await requireAdminSession(req);
+  if(req.query?.view==='wallet'){
+   if(req.method!=='GET')return res.status(405).json({error:'GET required'});
+   const stripe=new Stripe(process.env.STRIPE_SECRET_KEY,{apiVersion:'2026-03-25.dahlia',maxNetworkRetries:1,timeout:10000});
+   const [balance,page]=await Promise.all([cj('/shopping/pay/getBalance').catch(()=>null),stripe.checkout.sessions.list({limit:100,status:'complete',created:{gte:1795930852}})]);
+   const cents=x=>x!==null&&x!==undefined&&x!==''&&Number.isFinite(Number(x))&&Number(x)>=0?Math.round(Number(x)*100):null;
+   const amount=cents(balance?.amount);
+   const items=page.data.filter(s=>s.livemode===false&&s.payment_status==='paid'&&s.metadata?.owner===user.id&&s.metadata?.kind==='cj_cart'&&eligibleAddress(s)).map(s=>{
+    const groups=origins(s).map(origin=>{let status='AWAITING_VERIFICATION';try{status=JSON.parse(s.metadata?.['cj_status_'+origin]||'null')?.status||status}catch{}return {origin,status,hold:Boolean(s.metadata?.['cj_step_hold_'+origin])}});
+    const outstanding=!groups.length||groups.some(g=>!['PENDING','PROCESSING','UNSHIPPED','SHIPPED','DELIVERED','CANCELLED','CLOSED','TRASH'].includes(g.status));
+    return {ref:s.id.slice(-10),cost:quotedCost(s),groups,outstanding,queue:s.metadata?.cj_queue_state||null};
+   }).filter(x=>x.outstanding);
+   const estimated=items.reduce((n,x)=>n+(x.cost||0),0);
+   return res.json({balance:amount,checkedAt:new Date().toISOString(),estimated,unknownCosts:items.filter(x=>x.cost===null).length,orders:items,truncated:page.has_more,realPaymentsEnabled:false,deposit:null});
+  }
   if(req.method==='POST'){
    const input=req.body?.settings;
    if(!validSettings(input)||req.body?.confirm!==true)return res.status(400).json({error:'Invalid settings or confirmation missing'});
