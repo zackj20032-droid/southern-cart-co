@@ -76,6 +76,17 @@ export default async function handler(req,res){
    }
    console.info('CJ submission outcome',{ref:candidate.id.slice(-10),...cjSandbox});
   }
+  // Advance one verified, recent sandbox group per cycle, never a live CJ order.
+  const advances=eligible.filter(s=>s.created>1795930851&&autoCjEligible(s,policy)&&s.id!==candidate?.id&&s.metadata?.cj_all_claimed==='true').flatMap(s=>origins(s).map(origin=>({s,origin}))).filter(({s,origin})=>{
+   if(s.metadata?.['cj_step_hold_'+origin])return false;
+   try{const v=JSON.parse(s.metadata?.['cj_status_'+origin]||'null');return ['CREATED','IN_CART','UNPAID','PENDING','PROCESSING','SHIPPED'].includes(v?.status)}catch{return false}
+  });
+  let lifecycle={state:'skipped'};
+  if(advances.length&&Date.now()-started<15000){
+   const {s,origin}=advances[Math.floor(now/300)%advances.length];
+   const reference='SC-'+createHash('sha256').update(s.id).digest('hex').slice(0,30)+'-'+origin;
+   try{lifecycle=await autoCjSandbox(stripe,s,policy,body.jobNonce,reference);console.info('CJ automatic sandbox lifecycle',{ref:s.id.slice(-10),...lifecycle});}catch{lifecycle={state:'review_required'}}
+  }
   // Reconcile existing claims separately; delivered orders do not consume a status slot.
   const statusCandidates=eligible.filter(s=>s.id!==candidate?.id&&!terminal(s)&&(s.metadata?.cj_all_claimed==='true'||origins(s).some(origin=>s.metadata?.['cj_status_'+origin])||s.created<=1795930851));
   const statusCandidate=statusCandidates.length?statusCandidates[Math.floor(now/300)%statusCandidates.length]:null;
@@ -92,6 +103,6 @@ export default async function handler(req,res){
    }catch{errors++;}
   }
   const recovery=await recoverAbandoned(stripe,policy).catch(()=>({checked:0,sent:0,errors:1}));
-  return res.status(200).json({worker:'sc-sandbox-v1',kind:'orders',checked,accepted,pending,errors,candidates:candidates.length,recovery,cjSandbox,statusSync});
+  return res.status(200).json({worker:'sc-sandbox-v1',kind:'orders',checked,accepted,pending,errors,candidates:candidates.length,recovery,cjSandbox,statusSync,lifecycle});
  }catch(e){console.warn('Sandbox worker failed',{name:e.name});return res.status(502).json({error:'Worker failed'});}
 }
