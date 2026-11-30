@@ -4,6 +4,7 @@ import {requireAdminSession,fail} from './_lib/admin.js';
 import {emailState,sendDueEmails} from './_lib/order-notifications.js';
 import {readDelivery,buildDeliveryPayloads} from './_lib/delivery-payload.js';
 import {checkSupplier} from './_lib/supplier-guard.js';
+import {cjProgress,readVerifiedCjOrder,snapshot} from './_lib/cj-progress.js';
 import {businessSettings,simulationGate} from './_lib/business-settings.js';
 
 // Sandbox only. Never creates CJ orders, payouts, charges or wallet transfers.
@@ -92,7 +93,7 @@ export async function notify(stripe,s,o,settings=null){
 async function orderDetails(stripe,s,o){
  const lines=await stripe.checkout.sessions.listLineItems(s.id,{limit:100});
  const policy=await businessSettings().catch(()=>null);
- return {...o,cjQueue:{state:s.metadata?.cj_queue_state||null,reason:s.metadata?.cj_queue_reason||null},customerAccount:s.metadata?.owner||null,customer:{name:s.collected_information?.shipping_details?.name||s.shipping_details?.name||s.customer_details?.name||'',email:s.customer_details?.email||'',phone:s.customer_details?.phone||'',address:s.collected_information?.shipping_details?.address||s.shipping_details?.address||null},registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,o),emails:policy?.auto_emails?emailState(s,o,simulation(s,o)):{...emailState(s,o,simulation(s,o)),enabled:false,due:[]},simulationBlock:policy?(simulationGate(s,o,policy)||(s.metadata?.delivery_check==='hold'?s.metadata.delivery_reason:null)||(s.metadata?.supplier_check_state==='hold'?s.metadata.supplier_check_reason:null)):'Settings unavailable',deliveryCheck:s.metadata?.delivery_check||'not_checked',deliveryReason:s.metadata?.delivery_reason||null,supplierCheck:s.metadata?.supplier_check_state||'not_checked',supplierReason:s.metadata?.supplier_check_reason||null,items:lines.data.map(l=>({name:l.description,quantity:l.quantity,amount:l.amount_total})),confirmation:{subject:'Southern Cart Co. — TEST order '+s.id.slice(-10),body:o.status==='refunded'?'Your sandbox payment was fully refunded. No merchandise will ship.':o.status==='refund_pending'?'Your sandbox refund is pending. Simulated fulfillment is on hold.':'Your sandbox payment was recorded. This is a simulated order; no merchandise will ship.',sent:false}};
+ return {...o,cjProgress:cjProgress(s),cjQueue:{state:s.metadata?.cj_queue_state||null,reason:s.metadata?.cj_queue_reason||null},customerAccount:s.metadata?.owner||null,customer:{name:s.collected_information?.shipping_details?.name||s.shipping_details?.name||s.customer_details?.name||'',email:s.customer_details?.email||'',phone:s.customer_details?.phone||'',address:s.collected_information?.shipping_details?.address||s.shipping_details?.address||null},registered:s.metadata?.sandbox_order_registered==='true',simulation:simulation(s,o),emails:policy?.auto_emails?emailState(s,o,simulation(s,o)):{...emailState(s,o,simulation(s,o)),enabled:false,due:[]},simulationBlock:policy?(simulationGate(s,o,policy)||(s.metadata?.delivery_check==='hold'?s.metadata.delivery_reason:null)||(s.metadata?.supplier_check_state==='hold'?s.metadata.supplier_check_reason:null)):'Settings unavailable',deliveryCheck:s.metadata?.delivery_check||'not_checked',deliveryReason:s.metadata?.delivery_reason||null,supplierCheck:s.metadata?.supplier_check_state||'not_checked',supplierReason:s.metadata?.supplier_check_reason||null,items:lines.data.map(l=>({name:l.description,quantity:l.quantity,amount:l.amount_total})),confirmation:{subject:'Southern Cart Co. — TEST order '+s.id.slice(-10),body:o.status==='refunded'?'Your sandbox payment was fully refunded. No merchandise will ship.':o.status==='refund_pending'?'Your sandbox refund is pending. Simulated fulfillment is on hold.':'Your sandbox payment was recorded. This is a simulated order; no merchandise will ship.',sent:false}};
 }
 async function raw(req){
  if(Buffer.isBuffer(req.body))return req.body;
@@ -133,6 +134,19 @@ export default async function handler(req,res){
    }
    if(body.action==='cancel'||body.action==='refund'){
     if(body.confirm!==true)return res.status(400).json({error:'Confirm the sandbox cancellation or refund'});
+    if(body.action==='cancel'){
+     // Never turn an already shipped order into a cancellation hold.
+     const {data:rows,error}=await client.from('sandbox_cj_order_attempts').select('reference,origin,state,cj_order_id,cj_status').eq('session_hash',createHash('sha256').update(s.id).digest('hex'));
+     if(error||!Array.isArray(rows))return res.status(503).json({error:'Supplier status unavailable; cancellation not applied'});
+     const blocked=['SHIPPED','DELIVERED','CLOSED','TRASH'];
+     if(cjProgress(s)?.groups.some(g=>blocked.includes(g.status))||['shipped','delivered'].includes(simulation(s,status)?.stage))return res.status(409).json({error:'Shipped or delivered orders require a return/refund review'});
+     for(const row of rows){
+      if(blocked.includes(row.cj_status))return res.status(409).json({error:'Shipped or delivered orders require a return/refund review'});
+      const verified=snapshot(s,await readVerifiedCjOrder(s,row),row);
+      if(!verified||verified.status==='UNKNOWN')return res.status(409).json({error:'Supplier status uncertain; cancellation not applied'});
+      if(blocked.includes(verified.status))return res.status(409).json({error:'Shipped or delivered orders require a return/refund review'});
+     }
+    }
     s=await stripe.checkout.sessions.update(s.id,{metadata:{sandbox_cancel_requested:'true'}});
     if(body.action==='refund'){
      const id=typeof s.payment_intent==='string'?s.payment_intent:s.payment_intent?.id;
