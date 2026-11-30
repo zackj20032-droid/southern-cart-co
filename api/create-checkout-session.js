@@ -1,3 +1,4 @@
+import releaseCheckout from './_lib/live-checkout-handler.js';
 import Stripe from 'stripe';
 import { createClient } from '@supabase/supabase-js';
 import { quoteCart } from './_lib/cart-quote.js';
@@ -16,6 +17,7 @@ function readAddress(address) {
  return {zip,country:'US'};
 }
 export default async function handler(req, res) {
+  if (req.method==='POST' && req.body?.action==='release_quote') { req.body={...req.body,action:'quote'}; return releaseCheckout(req,res); }
   res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'POST') return res.status(405).json({ error: 'POST required' });
   if (process.env.STRIPE_CHECKOUT_TEST_ENABLED !== 'true' || process.env.VERCEL_ENV === 'production') {
